@@ -1,0 +1,261 @@
+{
+  "schema_version": "1.1",
+  "admin_console_default_url": "https://gemini.admin.google.com/u/0/",
+  "enterprise_web_default_url": "https://enterprise.gemini.google.com/u/0/",
+  "workspace_data_permissions": {
+    "navigation_path": "Configurations -> Google Workspace -> Workspace data permissions",
+    "recommended_settings": {
+      "internal_sharing": "Always allow",
+      "access_to_internal_data": "Always allow",
+      "access_to_external_data": "Always allow",
+      "external_sharing": {
+        "mode": "Always require user approval",
+        "exemptions": [
+          "Except for trusted contacts",
+          "Allow automatic approvals"
+        ]
+      }
+    }
+  },
+  "connectors": {
+    "github": {
+      "display_name": "GitHub",
+      "navigation_path": "Library -> Connectors -> GitHub -> Manage access",
+      "scope": "Organization",
+      "reference_tool_count": 98,
+      "new_tools_default": "Allow if safe",
+      "bulk_baseline_step": "Click 'Set all tools' -> select 'Allow if safe' first, then promote the Allow list below and lock the Ask list.",
+      "allow_write_tools": [
+        {
+          "slug": "create_branch",
+          "ui_label": "Create Branch",
+          "category": "code_and_pr"
+        },
+        {
+          "slug": "push_files",
+          "ui_label": "Push Files",
+          "category": "code_and_pr"
+        },
+        {
+          "slug": "create_or_update_file",
+          "ui_label": "Create Or Update File",
+          "category": "code_and_pr"
+        },
+        {
+          "slug": "create_pull_request",
+          "ui_label": "Create Pull Request",
+          "category": "code_and_pr"
+        },
+        {
+          "slug": "update_pull_request",
+          "ui_label": "Update Pull Request",
+          "category": "code_and_pr"
+        },
+        {
+          "slug": "update_pull_request_branch",
+          "ui_label": "Update Pull Request Branch",
+          "category": "code_and_pr"
+        },
+        {
+          "slug": "pull_request_review_write",
+          "ui_label": "Pull Request Review Write",
+          "category": "code_and_pr"
+        },
+        {
+          "slug": "add_comment_to_pending_review",
+          "ui_label": "Add Comment To Pending Review",
+          "category": "code_and_pr"
+        },
+        {
+          "slug": "add_reply_to_pull_request_comment",
+          "ui_label": "Add Reply To Pull Request Comment",
+          "category": "code_and_pr"
+        },
+        {
+          "slug": "issue_write",
+          "ui_label": "Issue Write",
+          "category": "issues_and_dispatch"
+        },
+        {
+          "slug": "sub_issue_write",
+          "ui_label": "Sub Issue Write",
+          "category": "issues_and_dispatch"
+        },
+        {
+          "slug": "add_issue_comment",
+          "ui_label": "Add Issue Comment",
+          "category": "issues_and_dispatch"
+        },
+        {
+          "slug": "update_issue_comment",
+          "ui_label": "Update Issue Comment",
+          "category": "issues_and_dispatch"
+        },
+        {
+          "slug": "label_write",
+          "ui_label": "Label Write",
+          "category": "issues_and_dispatch"
+        },
+        {
+          "slug": "projects_write",
+          "ui_label": "Projects Write",
+          "category": "issues_and_dispatch"
+        },
+        {
+          "slug": "discussion_comment_write",
+          "ui_label": "Discussion Comment Write",
+          "category": "issues_and_dispatch"
+        }
+      ],
+      "allow_read_prefixes": [
+        "get_",
+        "list_",
+        "search_"
+      ],
+      "allow_read_exact": [
+        "actions_get",
+        "actions_list",
+        "check_dependency_vulnerabilities",
+        "custom_properties_read",
+        "github_support_docs_search",
+        "issue_read",
+        "projects_get",
+        "projects_list",
+        "pull_request_read",
+        "repository_ruleset_read",
+        "semantic_issue_similarity_search"
+      ],
+      "ask_tools": [
+        {
+          "slug": "delete_file",
+          "ui_label": "Delete File",
+          "reason": "Prevents unreviewed file deletion on remote branches."
+        },
+        {
+          "slug": "create_repository",
+          "ui_label": "Create Repository",
+          "reason": "Prevents accidental public/private repository creation in the organization."
+        },
+        {
+          "slug": "create_repository_ruleset",
+          "ui_label": "Create Repository Ruleset",
+          "reason": "Protects branch protection and org governance rulesets."
+        },
+        {
+          "slug": "actions_run_trigger",
+          "ui_label": "Actions Run Trigger",
+          "reason": "Prevents unreviewed production deployment workflow triggers."
+        }
+      ],
+      "allow_if_safe_tools": [
+        {
+          "slug": "merge_pull_request",
+          "ui_label": "Merge Pull Request",
+          "optional_allow_flag": "allow_merge_pr"
+        },
+        {
+          "slug": "fork_repository",
+          "ui_label": "Fork Repository"
+        },
+        {
+          "slug": "create_gist",
+          "ui_label": "Create Gist"
+        },
+        {
+          "slug": "update_gist",
+          "ui_label": "Update Gist"
+        },
+        {
+          "slug": "custom_properties_write",
+          "ui_label": "Custom Properties Write"
+        },
+        {
+          "slug": "request_copilot_review",
+          "ui_label": "Request Copilot Review"
+        },
+        {
+          "slug": "run_secret_scanning",
+          "ui_label": "Run Secret Scanning"
+        },
+        {
+          "slug": "star_repository",
+          "ui_label": "Star / Unstar Repository"
+        }
+      ]
+    },
+    "notion": {
+      "display_name": "Notion",
+      "navigation_path": "Library -> Connectors -> Notion -> Manage access",
+      "scope": "Organization",
+      "reference_tool_count": 79,
+      "new_tools_default": "Allow if safe",
+      "bulk_baseline_step": "Click 'Set all tools' -> select 'Allow if safe' first, then promote the Allow list below and lock the Ask list.",
+      "allow_write_tools": [
+        {
+          "slug": "notion-create-pages",
+          "ui_label": "Create Pages",
+          "category": "dual_ledger_dispatch"
+        },
+        {
+          "slug": "notion-update-page",
+          "ui_label": "Update Page",
+          "category": "dual_ledger_dispatch"
+        },
+        {
+          "slug": "notion-create-comment",
+          "ui_label": "Create Comment",
+          "category": "collaboration"
+        },
+        {
+          "slug": "notion-update-comment",
+          "ui_label": "Update Comment",
+          "category": "collaboration"
+        },
+        {
+          "slug": "notion-create-database",
+          "ui_label": "Create Database",
+          "category": "schema_provisioning"
+        },
+        {
+          "slug": "notion-update-data-source",
+          "ui_label": "Update Data Source",
+          "category": "schema_provisioning"
+        }
+      ],
+      "allow_read_prefixes": [
+        "notion-get-",
+        "notion-list-",
+        "notion-query-",
+        "notion-search",
+        "notion-calendar-list-"
+      ],
+      "allow_read_exact": [
+        "notion-fetch",
+        "notion-download-attachment",
+        "notion-download-skill",
+        "notion-memory-search",
+        "notion-read-session-event",
+        "notion-view-version",
+        "notion-check-mcp-next-steps",
+        "notion-show-advanced-analysis-next-steps"
+      ],
+      "ask_tools": [
+        {
+          "slug": "notion-delete-pages",
+          "ui_label": "Delete Pages",
+          "reason": "Prevents accidental page deletion or archival."
+        },
+        {
+          "slug": "notion-delete-databases",
+          "ui_label": "Delete Databases",
+          "reason": "Protects dispatch queue and knowledge base tables."
+        },
+        {
+          "slug": "notion-move-pages",
+          "ui_label": "Move Pages",
+          "reason": "Prevents unintended hierarchy moves across teamspaces."
+        }
+      ]
+    }
+  }
+}

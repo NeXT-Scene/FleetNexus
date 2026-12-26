@@ -1,0 +1,32 @@
+# Secrets & Local State
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+.hb_*.json
+.dedup_*.json
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+.venv/
+venv/
+
+# Worktrees & Runtime Logs
+.agy-worktrees/
+logs/
+workbuddy-inbox/
+workbuddy-outbox/
+
+# Node / Wrangler
+node_modules/
+.wrangler/
+.dev.vars
+
+# OS
+.DS_Store
+Thumbs.db

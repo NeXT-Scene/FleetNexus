@@ -1,0 +1,15 @@
+name = "fleet-nexus-edge-sync"
+main = "cf_sync_worker.js"
+compatibility_date = "2026-01-01"
+
+# 10-minute autonomous watchdog sweep for un-notified terminal tasks (Zero LLM cost, Zero Allow popups)
+[triggers]
+crons = ["*/10 * * * *"]
+
+# Optional: Uncomment after creating a KV namespace (`npx wrangler kv namespace create FLEET_KV`)
+# [[kv_namespaces]]
+# binding = "FLEET_KV"
+# id = "YOUR_CLOUDFLARE_KV_NAMESPACE_ID"
+
+[vars]
+FEISHU_DOMAIN = "feishu"

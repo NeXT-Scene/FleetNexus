@@ -1,0 +1,40 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "fleet-nexus"
+version = "1.1.0"
+description = "FleetNexus (星枢) — Zero-Actions-Cost Multi-Machine, Multi-Agent Orchestration Service, MCP Server & Agent Skill for Gemini Business / Enterprise"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.9"
+authors = [
+  { name = "NeXT SCENE Open Source", email = "opensource@nextscene.us" }
+]
+keywords = [
+  "mcp",
+  "multi-agent",
+  "orchestration",
+  "gemini",
+  "gemini-business",
+  "gemini-enterprise",
+  "antigravity",
+  "codex",
+  "hermes",
+  "workbuddy",
+  "cloudflare-workers",
+  "notion"
+]
+dependencies = [
+  "PyYAML>=6.0"
+]
+
+[project.scripts]
+fleet-nexus = "fleet_nexus.cli:main"
+fleet-nexus-mcp = "fleet_nexus.mcp_server:main"
+fleet-nexus-daemon = "fleet_nexus.dispatcher:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["fleet_nexus*"]

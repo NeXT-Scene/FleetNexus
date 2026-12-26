@@ -1,0 +1,202 @@
+# ==============================================================================
+# FleetNexus (星枢) — Heterogeneous Multi-Machine & Multi-Agent Topology Config
+# Copy or customize as `config/fleet_topology.yaml` (ZERO secrets in this file!)
+# ==============================================================================
+
+version: "1.0"
+
+notion_ecosystem:
+  dispatch_queue_db_id_env: "NOTION_DISPATCH_DB_ID"
+  work_log_db_id_env: "NOTION_WORK_LOG_DB_ID"
+  dispatch_queue_db_id: ""
+  work_log_db_id: ""
+
+github_ecosystem:
+  organizations:
+    - "your-org"
+
+# Physical Dual-Boot Mutex Groups (Same physical chassis -> only one OS booted at a time)
+mutex_groups:
+  dual-boot-tower:
+    description: "Workstation dual-booting Linux (Ubuntu) and Windows 11 — physically mutually exclusive"
+    members:
+      - "host:linux-gpu"
+      - "host:win-workstation-dormant"
+    current_primary_boot: "host:linux-gpu"
+    when_inactive_policy: "hold_waiting_host_boot"
+    overflow_reroute:
+      pure_code_or_tests: "host:cloud-worker"
+      cross_platform_build: "host:mac-studio"
+
+# Compute Nodes & Hardware-Aware Guardrails
+hosts:
+  "host:linux-gpu":
+    display_name: "Linux GPU Workstation (Ubuntu · Primary Robotics/AI Node)"
+    tailscale_host: "100.64.0.10"
+    os: "linux"
+    mutex_group: "dual-boot-tower"
+    compute_tier: "heavy_workstation"
+    workloads:
+      - "ros2"
+      - "embodied-ai"
+      - "cuda"
+      - "backend"
+      - "linux-gpu"
+    installed_engines:
+      - "antigravity"
+      - "codex"
+      - "hermes"
+    default_engine: "antigravity"
+    fallback_chain: ["antigravity", "codex", "hermes"]
+    default_cross_review: "codex"
+
+  "host:win-workstation-dormant":
+    display_name: "Windows 11 Partition (Dual-Boot Peer — Dormant When Linux Active)"
+    tailscale_host: "100.64.0.11"
+    os: "windows"
+    mutex_group: "dual-boot-tower"
+    compute_tier: "heavy_workstation_dormant"
+    workloads:
+      - "windows-legacy"
+    installed_engines:
+      - "antigravity"
+      - "codex"
+      - "hermes"
+      - "workbuddy"
+    default_engine: "antigravity"
+    fallback_chain: ["antigravity", "codex", "hermes"]
+    default_cross_review: "codex"
+
+  "host:win-3d":
+    display_name: "Windows 11 Creative & 3D Node (Unreal Engine / Blender / MiniProgram)"
+    tailscale_host: "100.64.0.20"
+    os: "windows"
+    mutex_group: null
+    compute_tier: "heavy_workstation"
+    workloads:
+      - "unreal-engine"
+      - "blender"
+      - "miniprogram"
+      - "3d-modeling"
+    protected_directories:
+      - "C:/Users/Public/ProtectedAssets"
+    installed_engines:
+      - "antigravity"
+      - "codex"
+      - "hermes"
+      - "workbuddy"
+    default_engine: "antigravity"
+    fallback_chain: ["antigravity", "codex", "hermes", "workbuddy"]
+    default_cross_review: "codex"
+
+  "host:mac-studio":
+    display_name: "macOS Apple Silicon Node (Unity / iOS / Full-Stack / Overflow Hub)"
+    tailscale_host: "100.64.0.30"
+    os: "macos"
+    mutex_group: null
+    compute_tier: "high_efficiency_idle"
+    workloads:
+      - "unity"
+      - "ios-macos"
+      - "fullstack-web"
+      - "parallel-overflow"
+    installed_engines:
+      - "antigravity"
+      - "codex"
+      - "hermes"
+      - "workbuddy"
+    hermes_profiles:
+      default: "gemini"
+    default_engine: "antigravity"
+    fallback_chain: ["antigravity", "codex", "hermes", "workbuddy"]
+    default_cross_review: "codex"
+
+  "host:mac-lite":
+    display_name: "Lightweight Office Laptop (Strictly Research / Docs / RPA Only)"
+    tailscale_host: "100.64.0.40"
+    os: "macos"
+    mutex_group: null
+    compute_tier: "lightweight_strict"
+    workloads:
+      - "daily-research-digest"
+      - "finance-ops"
+      - "legal-review"
+      - "web-rpa"
+    blocked_workloads:
+      - "unity"
+      - "unreal-engine"
+      - "blender"
+      - "ros2"
+      - "heavy-compile"
+      - "large-repo-refactor"
+    installed_engines:
+      - "hermes"
+      - "workbuddy"
+    hermes_profiles:
+      default: "default"
+      finance: "finance"
+      legal: "legal"
+    default_engine: "hermes"
+    fallback_chain: ["hermes", "workbuddy"]
+    default_cross_review: "none"
+
+  "host:cloud-worker":
+    display_name: "24x7 Cloud Linux Node (Always-On Schema / Web / CI / PR Review)"
+    tailscale_host: "100.64.0.50"
+    os: "linux"
+    mutex_group: null
+    compute_tier: "cloud_always_on"
+    workloads:
+      - "pure-python"
+      - "typescript-web"
+      - "unit-tests"
+      - "pr-cross-review"
+      - "docs-and-specs"
+    installed_engines:
+      - "antigravity"
+      - "codex"
+      - "hermes"
+    default_engine: "antigravity"
+    fallback_chain: ["antigravity", "codex", "hermes"]
+    default_cross_review: "codex"
+
+# Keyword-to-Host Smart Routing Rules
+routing_rules:
+  - match_any: ["ros2", "cuda", "isaac", "lerobot", "embodied", "lidar"]
+    preferred_host: "host:linux-gpu"
+    backup_host: "host:cloud-worker"
+  - match_any: ["unreal", "blender", "miniprogram", "wechatapp", "shader", "3d"]
+    preferred_host: "host:win-3d"
+    backup_host: "host:mac-studio"
+  - match_any: ["unity", "xcode", "swift", "ios", "quest-apk"]
+    preferred_host: "host:mac-studio"
+    backup_host: "host:linux-gpu"
+  - match_any: ["schema-only", "docs", "pure-cloud", "api-spec"]
+    preferred_host: "host:cloud-worker"
+    backup_host: "host:mac-studio"
+  - match_any: ["workbuddy", "invoice", "contract-check", "daily-brief", "rpa"]
+    preferred_host: "host:mac-lite"
+    backup_host: "host:mac-studio"
+
+# Four-Engine Model & Quota Cascade Policies
+engine_model_policies:
+  antigravity:
+    default_mode: "orchestrator"
+    orchestrator_model_slug: "gemini-pro-orchestrator"
+    planner_model: "carbon"
+    executor_models:
+      - "claude-opus-5-5-high"
+      - "gemini-helium-high"
+    quota_cascade:
+      precheck_source: "agy-powertools quota-samples.json (read-only)"
+      fallback_order:
+        - "gemini-pro-orchestrator"
+        - "gemini-helium-high"
+        - "codex:gpt-6.3-astra"
+  codex:
+    primary_complex_or_modeling_model: "gpt-6.3-astra"
+    cross_review_when_agy_primary_model: "gpt-6.2-sol"
+  hermes:
+    dev_mode_model: "auto"
+  workbuddy:
+    default_model: "hy4.1-flash"

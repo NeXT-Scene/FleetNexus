@@ -1,0 +1,289 @@
+#!/usr/bin/env python3
+"""
+FleetNexus (星枢) — Comprehensive Unit, MCP Protocol, Quota Cascade & Hygiene Test Suite
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import pathlib
+import re
+import tempfile
+import unittest
+from unittest import mock
+
+REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
+
+from fleet_nexus.dispatcher import (  # noqa: E402
+    DualLedgerClient,
+    EngineRunner,
+    FleetPolicyEngine,
+    build_receipt_meta,
+    default_config_path,
+    is_quota_exhausted,
+    load_topology,
+)
+from fleet_nexus.mcp_server import FleetNexusMCPServer  # noqa: E402
+
+
+class FleetNexusTestSuite(unittest.TestCase):
+    def setUp(self) -> None:
+        self.cfg_path = REPO_ROOT / "config" / "fleet_topology.example.yaml"
+        self.topology = load_topology(self.cfg_path)
+        self.policy = FleetPolicyEngine(self.topology)
+
+    def test_01_keyword_hardware_routing(self) -> None:
+        r_ros = self.policy.recommend_route("Refactor ROS2 lidar pointcloud node with CUDA")
+        self.assertEqual(r_ros["recommended_host"], "host:linux-gpu")
+        self.assertEqual(r_ros["primary_engine"], "antigravity")
+        self.assertEqual(r_ros["model_tier"], "gemini-pro-orchestrator")
+
+        r_3d = self.policy.recommend_route("Fix Unreal Engine 5 HLSL shader & Blender export")
+        self.assertEqual(r_3d["recommended_host"], "host:win-3d")
+
+        r_ios = self.policy.recommend_route("Build Unity Xcode iOS target")
+        self.assertEqual(r_ios["recommended_host"], "host:mac-studio")
+
+        r_rpa = self.policy.recommend_route("Generate daily-brief and invoice summary via workbuddy")
+        self.assertEqual(r_rpa["recommended_host"], "host:mac-lite")
+        self.assertEqual(r_rpa["primary_engine"], "hermes")
+
+    def test_02_dual_boot_physical_mutex(self) -> None:
+        now = 1_700_000_000.0
+        # Peer OS (host:linux-gpu) sent heartbeat 5 minutes ago -> Windows dual-boot partition must hold
+        disp, chain = self.policy.validate_and_select_engines(
+            "host:win-workstation-dormant",
+            "auto",
+            [],
+            peer_heartbeats={"host:linux-gpu": now - 300},
+            now_ts=now,
+        )
+        self.assertEqual(disp, "hold_mutex")
+        self.assertEqual(chain, [])
+
+        # Peer OS heartbeat older than 30 mins (2000s) -> allowed to proceed
+        disp2, chain2 = self.policy.validate_and_select_engines(
+            "host:win-workstation-dormant",
+            "auto",
+            [],
+            peer_heartbeats={"host:linux-gpu": now - 2000},
+            now_ts=now,
+        )
+        self.assertEqual(disp2, "proceed")
+        self.assertEqual(chain2[0], "antigravity")
+
+    def test_03_lightweight_node_guardrails(self) -> None:
+        # Blocked workload rejected on host:mac-lite
+        disp, _ = self.policy.validate_and_select_engines("host:mac-lite", "auto", ["unreal-engine"])
+        self.assertEqual(disp, "reject_capability")
+
+        # Heavy engine not installed on host:mac-lite rejected
+        disp2, _ = self.policy.validate_and_select_engines("host:mac-lite", "antigravity", [])
+        self.assertEqual(disp2, "reject_capability")
+
+    def test_04_codex_model_selection_and_non_repo_flag(self) -> None:
+        task_primary = {"title": "3D mesh pipeline", "prompt": "Build mesh decimation", "engine": "codex"}
+        self.assertEqual(EngineRunner.select_codex_model(task_primary, as_cross_review=False, agy_primary=False), "gpt-6.3-astra")
+        self.assertEqual(EngineRunner.select_codex_model(task_primary, as_cross_review=True, agy_primary=True), "gpt-6.2-sol")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            runner = EngineRunner(pathlib.Path(tmp), "host:linux-gpu", self.topology["hosts"]["host:linux-gpu"])
+            with mock.patch("shutil.which", return_value="/usr/local/bin/codex"), mock.patch("subprocess.run") as m_run:
+                m_run.return_value = mock.Mock(returncode=0, stdout='{"ok":true}', stderr="")
+                rc, out = runner.run_engine("codex", task_primary, cwd=None)
+                self.assertEqual(rc, 0)
+                called_cmd = m_run.call_args[0][0]
+                self.assertIn("--skip-git-repo-check", called_cmd)
+                self.assertIn("gpt-6.3-astra", called_cmd)
+                self.assertIn("[codex model=gpt-6.3-astra]", out)
+
+    def test_05_antigravity_orchestrator_to_helium_quota_cascade(self) -> None:
+        task = {"title": "API service", "prompt": "Implement endpoint", "engine": "antigravity"}
+        with tempfile.TemporaryDirectory() as tmp:
+            runner = EngineRunner(pathlib.Path(tmp), "host:linux-gpu", self.topology["hosts"]["host:linux-gpu"])
+            side_effects = [
+                mock.Mock(returncode=1, stdout="", stderr="Error 429 Too Many Requests: quota exceeded for claude-opus"),
+                mock.Mock(returncode=0, stdout='{"status":"completed_via_helium"}', stderr=""),
+            ]
+            with mock.patch("shutil.which", return_value="/usr/local/bin/agy"), \
+                 mock.patch.object(EngineRunner, "_read_powertools_exhausted_pools", return_value=[]), \
+                 mock.patch("subprocess.run", side_effect=side_effects) as m_run:
+                rc, out = runner.run_engine("antigravity", task, cwd=None)
+                self.assertEqual(rc, 0)
+                self.assertEqual(m_run.call_count, 2)
+                self.assertIn("gemini-pro-orchestrator", m_run.call_args_list[0][0][0])
+                self.assertIn("gemini-helium-high", m_run.call_args_list[1][0][0])
+                self.assertIn("[agy model=gemini-helium-high]", out)
+
+    def test_06_workbuddy_hy41_flash_staging(self) -> None:
+        task = {"title": "Invoice Check", "prompt": "Verify Q4 receipts", "dedup_key": "notion://test-123"}
+        with tempfile.TemporaryDirectory() as tmp:
+            runner = EngineRunner(pathlib.Path(tmp), "host:mac-lite", self.topology["hosts"]["host:mac-lite"])
+            rc, out = runner.run_engine("workbuddy", task, cwd=None)
+            self.assertEqual(rc, 0)
+            self.assertIn("hy4.1-flash", out)
+
+    def test_07_client_heartbeat_coalescing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(
+            os.environ, {"CF_SYNC_BASE_URL": "https://sync.example.workers.dev", "CF_SYNC_TOKEN": "tok-test"}
+        ):
+            ledger = DualLedgerClient("host:linux-gpu", self.topology, dry_run=False, workspace_root=pathlib.Path(tmp))
+            self.assertEqual(ledger.heartbeat_interval_sec, 900)  # mutex host = 15m
+            with mock.patch("fleet_nexus.dispatcher.HttpHelper.json_request", return_value={"heartbeats": {"host:linux-gpu": 1000.0}}) as m_http:
+                hb1 = ledger.send_heartbeat(now_ts=1000.0)
+                hb2 = ledger.send_heartbeat(now_ts=1200.0)  # +200s < 900s -> cached, zero network call!
+                self.assertEqual(m_http.call_count, 1)
+                self.assertEqual(hb1, hb2)
+
+    def test_08_mcp_server_jsonrpc_protocol(self) -> None:
+        srv = FleetNexusMCPServer(self.cfg_path)
+        init_resp = srv.handle_rpc({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+        self.assertEqual(init_resp["result"]["serverInfo"]["name"], "fleet-nexus-mcp")
+
+        tools_resp = srv.handle_rpc({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
+        tool_names = [t["name"] for t in tools_resp["result"]["tools"]]
+        self.assertIn("fleet_list_nodes", tool_names)
+        self.assertIn("fleet_recommend_route", tool_names)
+        self.assertIn("fleet_dispatch_task", tool_names)
+
+        call_resp = srv.handle_rpc({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {"name": "fleet_recommend_route", "arguments": {"task_description": "CUDA ROS2 SLAM pipeline"}},
+        })
+        self.assertFalse(call_resp["result"]["isError"])
+        body = json.loads(call_resp["result"]["content"][0]["text"])
+        self.assertEqual(body["recommended_host"], "host:linux-gpu")
+
+    def test_09_receipt_meta_and_quota_regex(self) -> None:
+        self.assertTrue(is_quota_exhausted("HTTP 429 Too Many Requests"))
+        self.assertTrue(is_quota_exhausted("当前账号配额已用完，请稍后重试"))
+        meta = build_receipt_meta(
+            {"notion_page_id": "demo-page", "pipeline_id": "pipe-01", "pipeline_hop": 2},
+            "host:mac-studio",
+            "antigravity",
+            "PASS",
+            "ADVANCE",
+        )
+        self.assertIn("pipeline: pipe-01 (hop 2)", meta)
+        self.assertIn("outcome: PASS", meta)
+
+    def test_10_strict_zero_secret_and_zero_pii_hygiene(self) -> None:
+        forbidden_patterns = [
+            r"ntn_[A-Za-z0-9]{20,}",
+            r"secret_[A-Za-z0-9]{20,}",
+            r"ghp_[A-Za-z0-9]{20,}",
+            r"github_pat_[A-Za-z0-9_]{20,}",
+            r"43f100d7",
+            r"3e7100d7",
+            r"e34adaa8",
+            r"100\.74\.150\.",
+            r"100\.117\.34\.",
+            r"100\.108\.80\.",
+            r"100\.70\.10\.",
+            r"zf2163@",
+            r"muso@nextscene\.us",
+            r"musofan",
+            r"441100d7",
+        ]
+        for path in REPO_ROOT.rglob("*"):
+            if not path.is_file() or ".git" in path.parts or "__pycache__" in path.parts:
+                continue
+            if path.name == "test_fleet_nexus.py" or path.suffix in {".png", ".jpg", ".pyc", ".zip"}:
+                continue
+            content = path.read_text(encoding="utf-8", errors="ignore")
+            for pat in forbidden_patterns:
+                self.assertIsNone(
+                    re.search(pat, content),
+                    f"Forbidden secret/PII pattern '{pat}' found in {path.relative_to(REPO_ROOT)}",
+                )
+
+    def test_11_gemini_connector_policy_classification(self) -> None:
+        from fleet_nexus import gemini_governance
+
+        # Routine write tools that previously prompted under AUTO_GUARDIAN -> Allow
+        gh_issue = gemini_governance.audit_tool_classification("github", "issue_write")
+        self.assertEqual(gh_issue["recommended_access"], "Allow")
+        self.assertEqual(gh_issue["backend_state"], "ALLOWED")
+
+        nt_create = gemini_governance.audit_tool_classification("notion", "notion-create-pages")
+        self.assertEqual(nt_create["recommended_access"], "Allow")
+
+        # Read-only prefix tools -> Allow
+        gh_read = gemini_governance.audit_tool_classification("github", "list_pull_requests")
+        self.assertEqual(gh_read["recommended_access"], "Allow")
+        nt_query = gemini_governance.audit_tool_classification("notion", "notion-query-data-sources")
+        self.assertEqual(nt_query["recommended_access"], "Allow")
+
+        # Destructive tools -> Ask
+        gh_del = gemini_governance.audit_tool_classification("github", "delete_file")
+        self.assertEqual(gh_del["recommended_access"], "Ask")
+        nt_del = gemini_governance.audit_tool_classification("notion", "notion-delete-databases")
+        self.assertEqual(nt_del["recommended_access"], "Ask")
+
+        # Merge PR defaults to Allow if safe unless allow_merge_pr=True
+        gh_merge_default = gemini_governance.audit_tool_classification("github", "merge_pull_request", allow_merge_pr=False)
+        self.assertEqual(gh_merge_default["recommended_access"], "Allow if safe")
+        gh_merge_optin = gemini_governance.audit_tool_classification("github", "merge_pull_request", allow_merge_pr=True)
+        self.assertEqual(gh_merge_optin["recommended_access"], "Allow")
+
+        # JSON fallback works identically without YAML
+        json_policy = REPO_ROOT / "config" / "gemini_connector_policies.json"
+        plan_json = gemini_governance.build_connector_plan("all", policy_path=json_policy)
+        self.assertEqual(len(plan_json["connectors"]["github"]["allow_write_tools"]), 16)
+        self.assertEqual(len(plan_json["connectors"]["notion"]["allow_write_tools"]), 6)
+
+    def test_12_gemini_checklist_and_agent_prompt_safety(self) -> None:
+        from fleet_nexus import gemini_governance
+
+        chk_zh = gemini_governance.render_admin_checklist("all", lang="zh")
+        self.assertIn("Issue Write", chk_zh)
+        self.assertIn("Create Pages", chk_zh)
+        self.assertIn("Delete Databases", chk_zh)
+
+        spec = gemini_governance.build_admin_browser_agent_prompt(
+            admin_url="https://gemini.admin.google.com/u/0/",
+            connector="all",
+            lang="en",
+            clear_pending_orgs=["acme-org"],
+        )
+        self.assertIn("[FleetNexus Connector Allow OK]", spec["prompt"])
+        self.assertIn("Do NOT deploy any background polling/clicker daemon", spec["prompt"])
+        self.assertIn("Needs-Login", spec["prompt"])
+        self.assertIn("acme-org", spec["prompt"])
+
+    def test_13_mcp_and_cli_gemini_allow_integration(self) -> None:
+        import io
+        from contextlib import redirect_stdout
+        from fleet_nexus import cli
+
+        srv = FleetNexusMCPServer(self.cfg_path)
+        tools_resp = srv.handle_rpc({"jsonrpc": "2.0", "id": 10, "method": "tools/list"})
+        tool_names = [t["name"] for t in tools_resp["result"]["tools"]]
+        self.assertIn("fleet_gemini_connector_policy", tool_names)
+
+        call_resp = srv.handle_rpc({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": {
+                "name": "fleet_gemini_connector_policy",
+                "arguments": {"mode": "browser_agent_prompt", "connector": "github", "lang": "zh"},
+            },
+        })
+        self.assertFalse(call_resp["result"]["isError"])
+        body = json.loads(call_resp["result"]["content"][0]["text"])
+        self.assertIn("Issue Write", body["prompt"])
+
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            cli.main(["gemini-allow", "check-tool", "--connector", "github", "--tool", "issue_write"])
+        cli_out = json.loads(buf.getvalue())
+        self.assertEqual(cli_out["recommended_access"], "Allow")
+
+
+if __name__ == "__main__":
+    unittest.main()
+
