@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
-FleetNexus (星枢) — Node Supervisor & Dual-Ledger Dispatcher
-=============================================================
+FleetNexus (星枢) — Node Supervisor & Dual-Ledger Dispatcher (v1.2.0)
+=====================================================================
 Runs on Linux (systemd), macOS (LaunchAgent), Windows (Scheduled Task), and Cloud VMs.
 
 Core Capabilities:
@@ -10,16 +10,20 @@ Core Capabilities:
    - Enforces physical dual-boot mutex groups (`Waiting Host Boot` when peer OS is active).
    - Enforces lightweight node constraints (blocks heavy engines/workloads on low-compute nodes).
    - Protects sensitive local directory paths defined per host.
-3. Isolated Git Worktrees + Single-Writer Daily Deduplication.
-4. Four-Engine Model Routing & Quota Cascade:
-   - Google Antigravity (`agy`): Orchestrator mode (`gemini-pro-orchestrator`: Carbon planner +
-     Claude Opus 5.5 / Helium executor), optional read-only `agy-powertools` quota pre-check,
-     automatic intra-engine downgrade (`-> gemini-helium-high`) and cross-engine fallback (`-> codex`).
-   - OpenAI Codex (`codex`): `-m gpt-6.3-astra` for 3D modeling / complex primary dev; `-m gpt-6.2-sol`
-     for independent blind cross-review when Antigravity is primary; auto `--skip-git-repo-check` on
-     non-repo ops tasks.
+3. Client-Visible & Isolated Workspaces + Single-Writer Daily Deduplication.
+4. Four-Engine Model Routing, Full-Chain Continuation & Self-Healing Auto-Repair (v1.2.0):
+   - Google Antigravity (`agy`): First-class primary engine (`gemini-pro-orchestrator`: Carbon planner +
+     Claude Opus 5.5 / Helium executor), automatic app-bundle CLI discovery on macOS/Linux/Windows,
+     read-only `agy-powertools` quota pre-check, and intra-engine downgrade (`-> gemini-helium-high`).
+   - OpenAI Codex (`codex`): `-m gpt-6.3-astra` for 3D modeling / primary dev; `-m gpt-6.2-sol` for
+     blind cross-review; automatic self-heal retry with `-c mcp_servers={}` when broken local MCP
+     endpoints cause `rmcp::transport` / OAuth startup crashes.
    - Hermes Agent (`hermes`): Profile-aware `-p <profile> --source cli --model auto` + session tagging.
    - WorkBuddy (`workbuddy`): Controlled drop-folder inbox/outbox protocol (`hy4.1-flash`).
+   - Never-Stop-Dead Continuation: Non-zero engine crashes no longer abort the fallback chain early;
+     FleetNexus runs a bounded `[AUTO-REPAIR & CONTINUE]` self-healing pass, cascades across all
+     remaining execution engines, and if genuinely blocked, scrubs, commits/pushes, and returns full
+     structured `[BLOCK_DIAGNOSTIC]` logs to Notion, GitHub, and Feishu.
 5. Instant Push Callbacks: Emits structured `[RECEIPT_META]` + `/api/task-event` to Cloudflare Edge
    for Feishu/Lark Bot, Google Chat, Slack, and WeCom notifications + zero-popup `Auto-Next on PASS`.
 """
@@ -52,8 +56,8 @@ LOG = logging.getLogger("fleet_nexus.dispatcher")
 
 HEADLESS_SAFETY_PREAMBLE = """[FLEETNEXUS HEADLESS EXECUTION CONTRACT]
 1. You are running non-interactively inside an automated workspace orchestrated by FleetNexus.
-2. DO NOT ask interactive clarifying questions or launch interactive browser permission prompts.
-3. Stay strictly inside the assigned Git worktree. NEVER modify `main`/`master` directly, force-push, or delete untracked user directories.
+2. DO NOT ask interactive clarifying questions or launch interactive browser/AppleEvents permission modals.
+3. Stay strictly inside the assigned workspace. NEVER force-push or delete untracked user directories.
 4. Read `AGENTS.md` if present in the repository root and obey all contract/test gates.
 5. Run verification tests before concluding. If blocked by missing hardware or credentials, document the exact blocker in `DISPATCH_RECEIPT.md` and exit cleanly.
 """
@@ -69,6 +73,57 @@ QUOTA_ERROR_PATTERNS = [
     r"请求过于频繁",
     r"配额已用完",
 ]
+
+CODEX_MCP_ERROR_PATTERNS = [
+    r"rmcp::transport",
+    r"transport\s+channel\s+closed",
+    r"authrequirederror",
+    r"error\s+sending\s+request\s+for\s+url\s*\([^)]*/mcp\)",
+    r"mcp_servers",
+]
+
+SECRET_SCRUB_PATTERNS = [
+    (re.compile(r"(ntn_[A-Za-z0-9]{12,})"), "ntn_[REDACTED]"),
+    (re.compile(r"(secret_[A-Za-z0-9]{12,})"), "secret_[REDACTED]"),
+    (re.compile(r"(ghp_[A-Za-z0-9]{12,})"), "ghp_[REDACTED]"),
+    (re.compile(r"(github_pat_[A-Za-z0-9_]{12,})"), "github_pat_[REDACTED]"),
+    (re.compile(r"(sk-[A-Za-z0-9_-]{16,})"), "sk-[REDACTED]"),
+    (re.compile(r"(Bearer\s+[A-Za-z0-9._\-]{16,})", re.IGNORECASE), "Bearer [REDACTED]"),
+]
+
+
+def scrub_secrets(text: str) -> str:
+    """Redacts API tokens, bearer credentials, and secret keys before persisting or returning logs."""
+    cleaned = text
+    for pat, repl in SECRET_SCRUB_PATTERNS:
+        cleaned = pat.sub(repl, cleaned)
+    return cleaned
+
+
+def ensure_standard_tool_paths() -> None:
+    """Prepends standard user/system tool directories so headless LaunchAgent/systemd services find CLIs."""
+    home = pathlib.Path.home()
+    candidates = [
+        home / ".local" / "bin",
+        home / ".hermes" / "hermes-agent" / "venv" / "bin",
+        pathlib.Path("/Applications/Antigravity.app/Contents/Resources/app/bin"),
+        pathlib.Path("/opt/homebrew/bin"),
+        pathlib.Path("/usr/local/bin"),
+    ]
+    if platform.system().lower().startswith("win"):
+        appdata = os.environ.get("APPDATA", "")
+        if appdata:
+            candidates.insert(0, pathlib.Path(appdata) / "npm")
+        candidates.insert(0, home / "scoop" / "shims")
+
+    existing = os.environ.get("PATH", "").split(os.pathsep) if os.environ.get("PATH") else []
+    prepended: List[str] = []
+    for cand in candidates:
+        s = str(cand)
+        if cand.is_dir() and s not in existing and s not in prepended:
+            prepended.append(s)
+    if prepended:
+        os.environ["PATH"] = os.pathsep.join(prepended + existing)
 
 
 def default_config_path() -> pathlib.Path:
@@ -119,6 +174,28 @@ def load_topology(config_path: pathlib.Path) -> Dict[str, Any]:
 def is_quota_exhausted(output_text: str) -> bool:
     lowered = output_text.lower()
     return any(re.search(pat, lowered) for pat in QUOTA_ERROR_PATTERNS)
+
+
+def is_codex_mcp_transport_error(output_text: str) -> bool:
+    lowered = output_text.lower()
+    return any(re.search(pat, lowered) for pat in CODEX_MCP_ERROR_PATTERNS)
+
+
+def classify_failure_reason(rc: int, output_text: str) -> str:
+    if rc == 127:
+        return "binary_not_found"
+    if rc == 124:
+        return "execution_timeout"
+    if is_quota_exhausted(output_text):
+        return "quota_or_rate_limit"
+    if is_codex_mcp_transport_error(output_text):
+        return "mcp_transport_or_auth_error"
+    lowered = output_text.lower()
+    if "permission denied" in lowered or "operation not permitted" in lowered:
+        return "permission_error"
+    if "modulenotfounderror" in lowered or "cannot find module" in lowered or "command not found" in lowered:
+        return "missing_dependency_or_env"
+    return f"exit_code_{rc}"
 
 
 class FleetPolicyEngine:
@@ -228,7 +305,7 @@ class HttpHelper:
         data = json.dumps(payload).encode("utf-8") if payload is not None else None
         req_headers = {
             "Content-Type": "application/json",
-            "User-Agent": "FleetNexus-Dispatcher/1.0 (+https://github.com/NeXT-Scene/FleetNexus)",
+            "User-Agent": "FleetNexus-Dispatcher/1.2 (+https://github.com/NeXT-Scene/FleetNexus)",
             **headers,
         }
         req = urllib.request.Request(url, data=data, headers=req_headers, method=method)
@@ -533,8 +610,9 @@ class DualLedgerClient:
         summary: str,
         pr_url: Optional[str] = None,
     ) -> None:
+        safe_summary = scrub_secrets(summary)
         if self.dry_run:
-            LOG.info("[DRY-RUN] Status -> %s / %s: %s", gh_status_label, notion_status, summary)
+            LOG.info("[DRY-RUN] Status -> %s / %s: %s", gh_status_label, notion_status, safe_summary)
             return
 
         if task.get("repo") and task.get("issue_number") and shutil.which("gh"):
@@ -550,7 +628,7 @@ class DualLedgerClient:
                 ["gh", "issue", "edit", num, "--repo", repo, "--add-label", gh_status_label],
                 capture_output=True, text=True,
             )
-            comment_body = f"### 🤖 FleetNexus Node `{self.host_id}` Receipt (`{notion_status}`)\n\n{summary}"
+            comment_body = f"### 🤖 FleetNexus Node `{self.host_id}` Receipt (`{notion_status}`)\n\n{safe_summary}"
             if pr_url:
                 comment_body += f"\n\n- **Pull Request**: {pr_url}"
             subprocess.run(
@@ -561,7 +639,7 @@ class DualLedgerClient:
         if self.notion_token and task.get("notion_page_id"):
             props: Dict[str, Any] = {
                 "Status": {"select": {"name": notion_status}},
-                "Receipt Summary": {"rich_text": [{"text": {"content": summary[:1900]}}]},
+                "Receipt Summary": {"rich_text": [{"text": {"content": safe_summary[:1900]}}]},
             }
             if notion_status in ("Review Ready", "Blocked"):
                 props["Notified"] = {"checkbox": False}
@@ -580,6 +658,51 @@ class DualLedgerClient:
             except Exception as exc:
                 LOG.warning("Notion status patch warning: %s", exc)
 
+    def append_diagnostic_log_to_notion(
+        self,
+        task: Dict[str, Any],
+        log_file_path: pathlib.Path,
+        diagnostic_text: str,
+        pushed_branch_url: Optional[str] = None,
+    ) -> bool:
+        """Appends a scrubbed structured diagnostic log block directly to the Notion task page body on block."""
+        if self.dry_run or not self.notion_token or not task.get("notion_page_id"):
+            return False
+        safe_diag = scrub_secrets(diagnostic_text)[-1800:]
+        header_text = f"FleetNexus Block Diagnostic ({self.host_id}) — log: {log_file_path.name}"
+        if pushed_branch_url:
+            header_text += f" | branch log: {pushed_branch_url}"
+        children = [
+            {
+                "object": "block",
+                "type": "heading_3",
+                "heading_3": {"rich_text": [{"type": "text", "text": {"content": header_text[:200]}}]},
+            },
+            {
+                "object": "block",
+                "type": "code",
+                "code": {
+                    "language": "plain text",
+                    "rich_text": [{"type": "text", "text": {"content": safe_diag}}],
+                },
+            },
+        ]
+        try:
+            HttpHelper.json_request(
+                "PATCH",
+                f"https://api.notion.com/v1/blocks/{task['notion_page_id']}/children",
+                headers={
+                    "Authorization": f"Bearer {self.notion_token}",
+                    "Notion-Version": "2022-06-28",
+                },
+                payload={"children": children},
+                timeout=15,
+            )
+            return True
+        except Exception as exc:
+            LOG.warning("Notion diagnostic block append skipped (%s).", exc)
+            return False
+
     def emit_task_event(
         self,
         task: Dict[str, Any],
@@ -590,6 +713,7 @@ class DualLedgerClient:
     ) -> List[str]:
         if self.dry_run:
             return []
+        safe_summary = scrub_secrets(summary)
         delivered: List[str] = []
         payload: Dict[str, Any] = {
             "host_id": self.host_id,
@@ -603,7 +727,7 @@ class DualLedgerClient:
             "pipeline_hop": int(task.get("pipeline_hop") or 1),
             "auto_advance": task.get("auto_advance", "Notify Only"),
             "next_task_spec": task.get("next_task_spec", ""),
-            "summary": summary[:800],
+            "summary": safe_summary[:800],
         }
         cf_delivered: List[str] = []
         if self.cf_sync_url and self.cf_sync_token:
@@ -623,7 +747,7 @@ class DualLedgerClient:
                 LOG.warning("CF task-event callback skipped (%s).", exc)
 
         icon = "✅" if outcome == "PASS" else ("❌" if outcome == "BLOCKED" else "⚠️")
-        clean_body = re.sub(r"^\[RECEIPT_META\][\s\S]*?\n\n", "", summary).strip()
+        clean_body = re.sub(r"^\[RECEIPT_META\][\s\S]*?\n\n", "", safe_summary).strip()
         short_msg = (
             f"{icon} [{self.host_id}/{engine_used}] {task.get('title', '')[:100]}\n"
             f"Outcome: {outcome}\n{clean_body[:360]}"
@@ -712,8 +836,38 @@ def build_receipt_meta(
     return "\n".join(lines) + "\n\n"
 
 
+def format_block_diagnostic_report(
+    task: Dict[str, Any],
+    host_id: str,
+    attempt_logs: List[Dict[str, Any]],
+    log_path: pathlib.Path,
+    pushed_log_url: Optional[str] = None,
+) -> str:
+    """Builds a structured, human- & agent-readable [BLOCK_DIAGNOSTIC] summary when all attempts fail."""
+    last_eng = attempt_logs[-1]["engine"] if attempt_logs else (task.get("engine") or "unknown")
+    meta = build_receipt_meta(task, host_id, last_eng, "BLOCKED", "STOP_FOR_HUMAN")
+    lines = [
+        meta.rstrip(),
+        "",
+        "[BLOCK_DIAGNOSTIC]",
+        f"log_file: {log_path}",
+    ]
+    if pushed_log_url:
+        lines.append(f"remote_branch_log: {pushed_log_url}")
+    lines.append(f"attempts_count: {len(attempt_logs)}")
+    for idx, att in enumerate(attempt_logs, 1):
+        stage = att.get("stage", "primary")
+        lines.append(
+            f"  {idx}. [{stage}] engine={att['engine']} rc={att['rc']} reason={att['reason']}"
+        )
+    if attempt_logs:
+        tail = scrub_secrets(attempt_logs[-1].get("output", ""))[-700:]
+        lines.extend(["", "Last error tail:", "```", tail, "```"])
+    return "\n".join(lines)
+
+
 class EngineRunner:
-    """Executes tasks inside isolated Git worktrees across Antigravity, Codex, Hermes, or WorkBuddy."""
+    """Executes tasks across Antigravity, Codex, Hermes, or WorkBuddy with self-healing & client visibility."""
 
     def __init__(self, workspace_root: pathlib.Path, host_id: str, host_cfg: Dict[str, Any]) -> None:
         self.workspace_root = workspace_root
@@ -721,15 +875,39 @@ class EngineRunner:
         self.host_cfg = host_cfg
         self.worktree_base = workspace_root / ".agy-worktrees"
         self.worktree_base.mkdir(parents=True, exist_ok=True)
+        self.engine_timeout_sec = int(os.environ.get("FLEET_ENGINE_TIMEOUT_SEC", "900"))
 
     def prepare_worktree(self, repo_full_name: str, branch: str) -> pathlib.Path:
         repo_name = repo_full_name.split("/")[-1]
+        client_repos_env = os.environ.get("FLEET_CLIENT_REPOS_DIR", "").strip()
+        if client_repos_env:
+            client_root = pathlib.Path(client_repos_env).expanduser()
+            canonical = client_root / repo_name
+            if (canonical / ".git").exists():
+                subprocess.run(["git", "-C", str(canonical), "fetch", "origin", "--prune"], capture_output=True, text=True)
+                safe_slug = re.sub(r"[^A-Za-z0-9_.-]+", "-", branch)
+                sib_wt = client_root / f"{repo_name}-wt-{safe_slug}"
+                if sib_wt.exists():
+                    return sib_wt
+                head_proc = subprocess.run(
+                    ["git", "-C", str(canonical), "symbolic-ref", "refs/remotes/origin/HEAD"],
+                    capture_output=True, text=True,
+                )
+                base_ref = head_proc.stdout.strip().replace("refs/remotes/", "") if head_proc.returncode == 0 else "origin/main"
+                subprocess.run(["git", "-C", str(canonical), "worktree", "prune"], capture_output=True, text=True)
+                subprocess.run(
+                    ["git", "-C", str(canonical), "worktree", "add", "-B", branch, str(sib_wt), base_ref],
+                    check=True,
+                )
+                return sib_wt
+
         base_clone = self.workspace_root / "repos" / repo_name
         base_clone.parent.mkdir(parents=True, exist_ok=True)
         if not (base_clone / ".git").exists():
             subprocess.run(["gh", "repo", "clone", repo_full_name, str(base_clone)], check=True)
         else:
             subprocess.run(["git", "-C", str(base_clone), "fetch", "origin", "--prune"], check=True)
+            subprocess.run(["git", "-C", str(base_clone), "worktree", "prune"], capture_output=True, text=True)
 
         safe_slug = re.sub(r"[^A-Za-z0-9_.-]+", "-", branch)
         wt_dir = self.worktree_base / f"{repo_name}-{safe_slug}"
@@ -746,6 +924,74 @@ class EngineRunner:
             check=True,
         )
         return wt_dir
+
+    @staticmethod
+    def _resolve_agy_binary() -> Optional[str]:
+        found = shutil.which("agy")
+        if found:
+            return found
+        home = pathlib.Path.home()
+        fallbacks = [
+            home / ".local" / "bin" / "agy",
+            pathlib.Path("/Applications/Antigravity.app/Contents/Resources/app/bin/agy"),
+            pathlib.Path("/opt/homebrew/bin/agy"),
+            pathlib.Path("/usr/local/bin/agy"),
+        ]
+        for cand in fallbacks:
+            if cand.is_file() and os.access(str(cand), os.X_OK):
+                return str(cand)
+        return None
+
+    @staticmethod
+    def _open_desktop_client_nonblocking(engine: str, cwd: Optional[pathlib.Path]) -> None:
+        if cwd is None or platform.system().lower() != "darwin":
+            return
+        if os.environ.get("FLEET_OPEN_DESKTOP_CLIENT", "1") == "0":
+            return
+        app_map = {
+            "antigravity": "Antigravity",
+            "codex": "Codex",
+            "workbuddy": "WorkBuddy",
+        }
+        app_name = app_map.get(engine)
+        if not app_name or not pathlib.Path(f"/Applications/{app_name}.app").exists():
+            return
+        try:
+            subprocess.Popen(
+                ["open", "-g", "-a", app_name, str(cwd)],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                close_fds=True,
+                start_new_session=True,
+            )
+        except Exception:
+            pass
+
+    @staticmethod
+    def _run_subprocess_bounded(
+        cmd: List[str],
+        cwd: Optional[pathlib.Path],
+        timeout_sec: int,
+        env: Optional[Dict[str, str]] = None,
+    ) -> Tuple[int, str]:
+        try:
+            proc = subprocess.run(
+                cmd,
+                cwd=str(cwd) if cwd else None,
+                env=env,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=timeout_sec,
+            )
+            combined = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
+            return (proc.returncode, combined)
+        except subprocess.TimeoutExpired as exc:
+            out_part = exc.stdout.decode("utf-8", errors="ignore") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
+            err_part = exc.stderr.decode("utf-8", errors="ignore") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
+            combined = f"[TIMEOUT after {timeout_sec}s] {' '.join(cmd[:3])}\n{out_part}\n{err_part}".strip()
+            return (124, combined)
 
     @staticmethod
     def _extract_hermes_session_id(output: str) -> Optional[str]:
@@ -775,7 +1021,7 @@ class EngineRunner:
         if mapped_profile and mapped_profile != "default":
             cmd.extend(["-p", mapped_profile])
         cmd.extend(["sessions", "rename", session_id, tagged[:90]])
-        subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+        subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30)
 
     @staticmethod
     def _read_powertools_exhausted_pools() -> List[str]:
@@ -806,13 +1052,22 @@ class EngineRunner:
             return os.environ.get("CODEX_REVIEW_MODEL", "gpt-6.2-sol")
         return os.environ.get("CODEX_PRIMARY_MODEL", "gpt-6.3-astra")
 
-    def run_engine(self, engine: str, task: Dict[str, Any], cwd: Optional[pathlib.Path]) -> Tuple[int, str]:
+    def run_engine(
+        self,
+        engine: str,
+        task: Dict[str, Any],
+        cwd: Optional[pathlib.Path],
+        override_prompt: Optional[str] = None,
+    ) -> Tuple[int, str]:
         tagged_title = task["title"] if task["title"].startswith(("[FleetNexus]", "[Gemini]")) else f"[FleetNexus] {task['title']}"
-        full_prompt = f"{HEADLESS_SAFETY_PREAMBLE}\n\n# {tagged_title}\n\n{task['prompt']}"
+        body_prompt = override_prompt if override_prompt is not None else task["prompt"]
+        full_prompt = f"{HEADLESS_SAFETY_PREAMBLE}\n\n# {tagged_title}\n\n{body_prompt}"
 
         if engine == "antigravity":
-            if not shutil.which("agy"):
-                return (127, "agy CLI binary not found in PATH")
+            agy_bin = self._resolve_agy_binary()
+            if not agy_bin:
+                return (127, "agy CLI binary not found in PATH or standard app bundle locations")
+            self._open_desktop_client_nonblocking("antigravity", cwd)
             exhausted_pools = self._read_powertools_exhausted_pools()
             orch_model = os.environ.get("AGY_ORCHESTRATOR_MODEL", "gemini-pro-orchestrator")
             opus_model = os.environ.get("AGY_OPUS_EXEC_MODEL", "claude-opus-5-5-high")
@@ -826,37 +1081,58 @@ class EngineRunner:
             )
             last_rc, last_out = 1, ""
             for m_slug in model_chain:
-                proc = subprocess.run(
-                    ["agy", "-p", full_prompt, "--model", m_slug, "--output-format", "json"],
-                    cwd=str(cwd) if cwd else None,
-                    capture_output=True, text=True, timeout=3600,
+                rc, combined = self._run_subprocess_bounded(
+                    [agy_bin, "-p", full_prompt, "--model", m_slug, "--output-format", "json"],
+                    cwd=cwd,
+                    timeout_sec=self.engine_timeout_sec,
                 )
-                combined = (proc.stdout + "\n" + proc.stderr).strip()
-                last_rc, last_out = proc.returncode, combined
-                if proc.returncode == 0:
+                last_rc, last_out = rc, combined
+                if rc == 0:
                     return (0, f"[agy model={m_slug}]\n{combined}")
                 lower_out = combined.lower()
-                if is_quota_exhausted(combined) or any(s in lower_out for s in ("unknown model", "not available", "invalid model")):
+                if is_quota_exhausted(combined) or any(
+                    s in lower_out for s in ("unknown model", "not available", "invalid model", "eof", "connection reset")
+                ):
                     continue
                 return (last_rc, combined)
             return (last_rc, last_out)
 
         if engine == "codex":
-            if not shutil.which("codex"):
+            codex_bin = shutil.which("codex")
+            if not codex_bin:
                 return (127, "codex CLI binary not found in PATH")
+            self._open_desktop_client_nonblocking("codex", cwd)
             agy_assist = task.get("engine") == "antigravity" and task.get("codex_role") == "assist"
             codex_model = self.select_codex_model(task, as_cross_review=False, agy_primary=agy_assist)
             codex_cmd = ["codex", "exec", "-m", codex_model, "--json"]
             if cwd is None:
                 codex_cmd.append("--skip-git-repo-check")
             codex_cmd.append(full_prompt)
-            proc = subprocess.run(codex_cmd, cwd=str(cwd) if cwd else None, capture_output=True, text=True, timeout=3600)
-            combined = (proc.stdout + "\n" + proc.stderr).strip()
-            if proc.returncode != 0 and "model" in combined.lower() and ("not found" in combined.lower() or "invalid" in combined.lower()):
-                fb_cmd = ["codex", "exec", "--json"] + (["--skip-git-repo-check"] if cwd is None else []) + [full_prompt]
-                proc2 = subprocess.run(fb_cmd, cwd=str(cwd) if cwd else None, capture_output=True, text=True, timeout=3600)
-                return (proc2.returncode, (proc2.stdout + "\n" + proc2.stderr).strip())
-            return (proc.returncode, f"[codex model={codex_model}]\n{combined}")
+            rc, combined = self._run_subprocess_bounded(codex_cmd, cwd=cwd, timeout_sec=self.engine_timeout_sec)
+
+            # Intra-engine Auto-Heal #1: Bypass broken user MCP servers (e.g. dead localhost MCP or expired Figma OAuth)
+            if rc != 0 and is_codex_mcp_transport_error(combined):
+                heal_cmd = [
+                    "codex", "exec", "-m", codex_model, "--json",
+                    "--full-auto", "-c", 'approval_policy="never"', "-c", "mcp_servers={}",
+                ]
+                if cwd is None:
+                    heal_cmd.append("--skip-git-repo-check")
+                heal_cmd.append(full_prompt)
+                rc_h, combined_h = self._run_subprocess_bounded(heal_cmd, cwd=cwd, timeout_sec=self.engine_timeout_sec)
+                return (
+                    rc_h,
+                    f"[codex model={codex_model} auto-heal=mcp_servers_isolated]\n{combined_h}",
+                )
+
+            # Intra-engine Auto-Heal #2: Fallback to default configured model if custom model slug rejected
+            if rc != 0 and "model" in combined.lower() and ("not found" in combined.lower() or "invalid" in combined.lower()):
+                fb_cmd = ["codex", "exec", "--json", "-c", "mcp_servers={}"] + (
+                    ["--skip-git-repo-check"] if cwd is None else []
+                ) + [full_prompt]
+                rc2, combined2 = self._run_subprocess_bounded(fb_cmd, cwd=cwd, timeout_sec=self.engine_timeout_sec)
+                return (rc2, combined2)
+            return (rc, f"[codex model={codex_model}]\n{combined}")
 
         if engine == "hermes":
             hermes_bin = shutil.which("hermes") or str(pathlib.Path.home() / ".hermes" / "hermes-agent" / "venv" / "bin" / "hermes")
@@ -869,7 +1145,7 @@ class EngineRunner:
             hermes_model = os.environ.get("HERMES_DEV_MODEL", "auto").strip()
             use_auto_model = bool(hermes_model) and (cwd is not None or task.get("repo") or task.get("hermes_mode") == "auto")
 
-            def _invoke(with_model: bool) -> subprocess.CompletedProcess[str]:
+            def _invoke(with_model: bool) -> Tuple[int, str]:
                 cmd = [hermes_bin]
                 run_env = dict(os.environ)
                 if mapped_profile:
@@ -880,13 +1156,11 @@ class EngineRunner:
                     cmd.extend(["--model", hermes_model])
                 if cwd is not None:
                     cmd.append("--worktree")
-                return subprocess.run(cmd, cwd=str(cwd) if cwd else None, env=run_env, capture_output=True, text=True, timeout=3600)
+                return self._run_subprocess_bounded(cmd, cwd=cwd, timeout_sec=self.engine_timeout_sec, env=run_env)
 
-            proc = _invoke(use_auto_model)
-            combined = (proc.stdout + "\n" + proc.stderr).strip()
-            if use_auto_model and proc.returncode != 0 and ("model" in combined.lower() or "unrecognized arguments" in combined.lower()):
-                proc = _invoke(False)
-                combined = (proc.stdout + "\n" + proc.stderr).strip()
+            rc, combined = _invoke(use_auto_model)
+            if use_auto_model and rc != 0 and ("model" in combined.lower() or "unrecognized arguments" in combined.lower()):
+                rc, combined = _invoke(False)
 
             sid = self._extract_hermes_session_id(combined)
             if sid:
@@ -894,7 +1168,7 @@ class EngineRunner:
                     self._rename_hermes_session(hermes_bin, sid, task["title"], mapped_profile)
                 except Exception:
                     pass
-            return (proc.returncode, combined)
+            return (rc, combined)
 
         if engine == "workbuddy":
             wb_model = os.environ.get("WORKBUDDY_MODEL", "hy4.1-flash")
@@ -916,6 +1190,94 @@ class EngineRunner:
 
         return (2, f"Unsupported engine: {engine}")
 
+    def run_self_heal_repair_pass(
+        self,
+        engine: str,
+        task: Dict[str, Any],
+        cwd: Optional[pathlib.Path],
+        failed_engine: str,
+        failed_rc: int,
+        failed_output: str,
+    ) -> Tuple[int, str]:
+        """Runs an automated repair-and-continue pass instead of stopping dead on a recoverable blocker."""
+        diag_snippet = scrub_secrets(failed_output)[-1600:]
+        repair_prompt = (
+            "[FLEETNEXUS AUTO-REPAIR & CONTINUE PASS]\n"
+            f"The previous execution attempt on engine `{failed_engine}` failed with exit code `{failed_rc}`.\n"
+            "DO NOT stop merely to report this error if it is locally fixable (e.g., missing virtualenv/dependency, "
+            "stale port/process lock, broken local config, PATH/symlink issue, or failing unit test).\n"
+            "1. Diagnose and fix the root cause shown in the error log below.\n"
+            "2. Immediately continue and complete the ORIGINAL TASK & verification checks.\n"
+            "3. Only exit non-zero if blocked by an external human credential or missing physical hardware.\n\n"
+            f"--- PREVIOUS ERROR LOG ---\n{diag_snippet}\n--- END ERROR LOG ---\n\n"
+            f"--- ORIGINAL TASK ---\n{task['prompt']}"
+        )
+        rc, out = self.run_engine(engine, task, cwd, override_prompt=repair_prompt)
+        return (rc, f"[auto-repair-pass via={engine} after={failed_engine}:rc={failed_rc}]\n{out}")
+
+    def persist_and_optionally_commit_block_log(
+        self,
+        task: Dict[str, Any],
+        today_str: str,
+        attempt_logs: List[Dict[str, Any]],
+        wt_dir: Optional[pathlib.Path],
+    ) -> Tuple[pathlib.Path, Optional[str]]:
+        """Persists full scrubbed logs to disk and optionally commits/pushes them to the task work branch."""
+        blocked_dir = self.workspace_root / "logs" / "blocked"
+        blocked_dir.mkdir(parents=True, exist_ok=True)
+        slug = hashlib.sha1(task["dedup_key"].encode("utf-8")).hexdigest()[:10]
+        log_path = blocked_dir / f"{today_str}-{slug}.log"
+
+        sections = [
+            f"# FleetNexus Blocked Task Diagnostic Log",
+            f"title: {task.get('title', '')}",
+            f"host: {self.host_id}",
+            f"dedup_key: {task.get('dedup_key', '')}",
+            f"timestamp_utc: {dt.datetime.now(dt.timezone.utc).isoformat()}",
+            f"attempts: {len(attempt_logs)}",
+            "",
+        ]
+        for idx, att in enumerate(attempt_logs, 1):
+            sections.extend([
+                f"=== Attempt #{idx} [{att.get('stage', 'primary')}] engine={att['engine']} rc={att['rc']} reason={att['reason']} ===",
+                scrub_secrets(att.get("output", "")),
+                "",
+            ])
+        full_log_text = "\n".join(sections)
+        log_path.write_text(full_log_text, encoding="utf-8")
+
+        pushed_url: Optional[str] = None
+        branch = (task.get("work_branch") or "").strip()
+        commit_logs_enabled = os.environ.get("FLEET_COMMIT_BLOCK_LOGS", "1") != "0"
+        if (
+            commit_logs_enabled
+            and wt_dir is not None
+            and (wt_dir / ".git").exists()
+            and task.get("repo")
+            and branch
+            and branch not in ("main", "master")
+        ):
+            try:
+                rel_log_dir = wt_dir / "logs" / "blocked"
+                rel_log_dir.mkdir(parents=True, exist_ok=True)
+                wt_log_file = rel_log_dir / log_path.name
+                wt_log_file.write_text(full_log_text, encoding="utf-8")
+                subprocess.run(["git", "-C", str(wt_dir), "add", str(wt_log_file)], check=True, capture_output=True, text=True)
+                subprocess.run(
+                    ["git", "-C", str(wt_dir), "commit", "-m", f"chore(fleet-diagnostics): blocked log {log_path.name}"],
+                    check=True, capture_output=True, text=True,
+                )
+                push_proc = subprocess.run(
+                    ["git", "-C", str(wt_dir), "push", "-u", "origin", branch],
+                    capture_output=True, text=True, timeout=60,
+                )
+                if push_proc.returncode == 0:
+                    pushed_url = f"https://github.com/{task['repo']}/blob/{branch}/logs/blocked/{log_path.name}"
+            except Exception as exc:
+                LOG.warning("Optional block-log branch push skipped (%s).", exc)
+
+        return (log_path, pushed_url)
+
     def run_codex_cross_review(self, wt_dir: pathlib.Path, task: Dict[str, Any]) -> str:
         if not shutil.which("codex"):
             return "Cross-review skipped: `codex` CLI not installed on this host."
@@ -926,9 +1288,12 @@ class EngineRunner:
             "(1) Contract/schema breaking risks, (2) Edge-case bugs or missing tests, "
             "(3) Protected-path or security issues, (4) Verdict: APPROVE or REQUEST_CHANGES."
         )
-        proc = subprocess.run(["codex", "exec", "-m", review_model, review_prompt], cwd=str(wt_dir), capture_output=True, text=True, timeout=900)
-        out = (proc.stdout or proc.stderr).strip()
-        return f"[model={review_model}]\n{out[:1450]}"
+        rc, out = self._run_subprocess_bounded(
+            ["codex", "exec", "-m", review_model, "-c", "mcp_servers={}", review_prompt],
+            cwd=wt_dir,
+            timeout_sec=600,
+        )
+        return f"[model={review_model} rc={rc}]\n{out[:1450]}"
 
     def commit_push_and_open_pr(self, wt_dir: pathlib.Path, task: Dict[str, Any], engine_used: str) -> Optional[str]:
         status_proc = subprocess.run(["git", "-C", str(wt_dir), "status", "--porcelain"], capture_output=True, text=True)
@@ -960,10 +1325,17 @@ def run_daemon_cycle(
     repos: List[str],
     workspace_root: pathlib.Path,
     dry_run: bool = False,
+    max_self_heal_rounds: Optional[int] = None,
 ) -> None:
+    ensure_standard_tool_paths()
     policy = FleetPolicyEngine(topology)
     ledger = DualLedgerClient(host_id, topology, dry_run=dry_run, workspace_root=workspace_root)
     runner = EngineRunner(workspace_root, host_id, topology["hosts"][host_id])
+    heal_budget = (
+        max_self_heal_rounds
+        if max_self_heal_rounds is not None
+        else int(os.environ.get("FLEET_MAX_SELF_HEAL_ROUNDS", "1"))
+    )
 
     peer_heartbeats = ledger.send_heartbeat()
     queued_tasks = ledger.poll_queued_tasks(repos)
@@ -990,34 +1362,115 @@ def run_daemon_cycle(
             ledger.update_status(task, "status:blocked", "Blocked", f"Rejected by `{host_id}` hardware/lightweight guardrails.")
             continue
 
-        ledger.update_status(task, "status:running", "Coding", f"Claimed on `{host_id}`. Chain: `{' -> '.join(engine_chain)}`.")
+        # Exclude drop-folder `workbuddy` from automatic coding failover unless explicitly requested
+        active_chain = (
+            engine_chain
+            if task.get("engine") == "workbuddy" or engine_chain == ["workbuddy"]
+            else [e for e in engine_chain if e != "workbuddy"]
+        ) or engine_chain
+
+        ledger.update_status(task, "status:running", "Coding", f"Claimed on `{host_id}`. Chain: `{' -> '.join(active_chain)}`.")
 
         wt_dir: Optional[pathlib.Path] = None
-        if task.get("repo") and engine_chain[0] != "workbuddy":
-            wt_dir = runner.prepare_worktree(task["repo"], task["work_branch"])
+        if task.get("repo") and active_chain[0] != "workbuddy":
+            try:
+                wt_dir = runner.prepare_worktree(task["repo"], task["work_branch"])
+            except Exception as wt_exc:
+                err_txt = f"Failed to prepare git worktree for `{task['repo']}` (`{task['work_branch']}`): {wt_exc}"
+                attempt_logs = [{"stage": "worktree_init", "engine": active_chain[0], "rc": 1, "reason": "git_worktree_error", "output": err_txt}]
+                log_path, _ = runner.persist_and_optionally_commit_block_log(task, today_str, attempt_logs, None)
+                diag = format_block_diagnostic_report(task, host_id, attempt_logs, log_path)
+                ledger.append_diagnostic_log_to_notion(task, log_path, err_txt)
+                ledger.update_status(task, "status:blocked", "Blocked", diag)
+                ledger.emit_task_event(task, active_chain[0], "BLOCKED", diag)
+                continue
 
-        chosen_engine = engine_chain[0]
+        chosen_engine = active_chain[0]
         rc, output = -1, ""
-        for eng in engine_chain:
+        attempt_logs: List[Dict[str, Any]] = []
+        available_live_engines: List[str] = []
+
+        # Pass 1: Full-Chain Continuation (never abort early on a single engine crash!)
+        for idx, eng in enumerate(active_chain):
             chosen_engine = eng
             rc, output = runner.run_engine(eng, task, wt_dir)
             if rc == 0:
                 break
-            if rc == 127 or is_quota_exhausted(output):
-                continue
-            break
+
+            reason = classify_failure_reason(rc, output)
+            attempt_logs.append({
+                "stage": "primary",
+                "engine": eng,
+                "rc": rc,
+                "reason": reason,
+                "output": output,
+            })
+            if rc != 127 and not is_quota_exhausted(output):
+                available_live_engines.append(eng)
+
+            if idx + 1 < len(active_chain):
+                next_eng = active_chain[idx + 1]
+                ledger.update_status(
+                    task,
+                    "status:running",
+                    "Coding",
+                    f"[Auto-Failover] `{eng}` failed (`{reason}`, rc={rc}); continuing with `{next_eng}`...",
+                )
+
+        # Pass 2: Self-Healing Auto-Repair & Continue Pass (fix local blocker & resume task before marking Blocked!)
+        if rc != 0 and heal_budget > 0 and available_live_engines:
+            repair_eng = available_live_engines[0]
+            last_fail = next((a for a in reversed(attempt_logs) if a["rc"] != 127), attempt_logs[-1])
+            for round_idx in range(1, heal_budget + 1):
+                ledger.update_status(
+                    task,
+                    "status:running",
+                    "Coding",
+                    f"[Auto-Repair {round_idx}/{heal_budget}] Running self-healing pass via `{repair_eng}` to fix `{last_fail['reason']}` and continue task...",
+                )
+                chosen_engine = repair_eng
+                rc, output = runner.run_self_heal_repair_pass(
+                    engine=repair_eng,
+                    task=task,
+                    cwd=wt_dir,
+                    failed_engine=last_fail["engine"],
+                    failed_rc=last_fail["rc"],
+                    failed_output=last_fail["output"],
+                )
+                if rc == 0:
+                    break
+                reason = classify_failure_reason(rc, output)
+                attempt_logs.append({
+                    "stage": f"auto_repair_{round_idx}",
+                    "engine": repair_eng,
+                    "rc": rc,
+                    "reason": reason,
+                    "output": output,
+                })
+                last_fail = attempt_logs[-1]
 
         if rc != 0:
-            if is_quota_exhausted(output):
+            all_quota = bool(attempt_logs) and all(att["reason"] == "quota_or_rate_limit" for att in attempt_logs)
+            if all_quota or (not attempt_logs and is_quota_exhausted(output)):
                 meta = build_receipt_meta(task, host_id, chosen_engine, "COOLDOWN", "FALLBACK_RETRY")
-                msg = f"{meta}All eligible engines ({', '.join(engine_chain)}) hit quota/rate limits."
+                msg = f"{meta}All eligible engines ({', '.join(active_chain)}) hit quota/rate limits."
                 ledger.update_status(task, "status:cooldown", "Quota Cooldown", msg)
                 ledger.emit_task_event(task, chosen_engine, "COOLDOWN", msg)
             else:
-                meta = build_receipt_meta(task, host_id, chosen_engine, "BLOCKED", "STOP_FOR_HUMAN")
-                msg = f"{meta}Engine `{chosen_engine}` exited with code {rc}:\n```\n{output[-800:]}\n```"
-                ledger.update_status(task, "status:blocked", "Blocked", msg)
-                ledger.emit_task_event(task, chosen_engine, "BLOCKED", msg)
+                log_path, pushed_log_url = runner.persist_and_optionally_commit_block_log(
+                    task, today_str, attempt_logs, wt_dir
+                )
+                diag = format_block_diagnostic_report(
+                    task, host_id, attempt_logs, log_path, pushed_log_url=pushed_log_url
+                )
+                ledger.append_diagnostic_log_to_notion(
+                    task,
+                    log_path,
+                    "\n\n".join(f"[{a['stage']}:{a['engine']} rc={a['rc']}]\n{a['output'][-600:]}" for a in attempt_logs),
+                    pushed_branch_url=pushed_log_url,
+                )
+                ledger.update_status(task, "status:blocked", "Blocked", diag)
+                ledger.emit_task_event(task, chosen_engine, "BLOCKED", diag)
             continue
 
         pr_url: Optional[str] = None
@@ -1025,20 +1478,22 @@ def run_daemon_cycle(
         if wt_dir is not None and task.get("repo"):
             pr_url = runner.commit_push_and_open_pr(wt_dir, task, chosen_engine)
             if task.get("cross_review") == "codex" and chosen_engine != "codex":
-                ledger.update_status(task, "status:running", "Cross-Review", f"Running `codex` blind review...", pr_url=pr_url)
+                ledger.update_status(task, "status:running", "Cross-Review", "Running `codex` blind review...", pr_url=pr_url)
                 review_note = "\n\n#### 🔍 Codex Blind Cross-Review\n" + runner.run_codex_cross_review(wt_dir, task)
 
         receipt_dir = workspace_root / "logs" / "receipts"
         receipt_dir.mkdir(parents=True, exist_ok=True)
         slug = hashlib.sha1(task["dedup_key"].encode("utf-8")).hexdigest()[:10]
         receipt_path = receipt_dir / f"{today_str}-{slug}.md"
-        receipt_path.write_text(f"# {task['title']}\n\n- Host: `{host_id}`\n- Engine: `{chosen_engine}`\n\n{output}{review_note}\n", encoding="utf-8")
+        safe_out = scrub_secrets(output)
+        receipt_path.write_text(f"# {task['title']}\n\n- Host: `{host_id}`\n- Engine: `{chosen_engine}`\n\n{safe_out}{review_note}\n", encoding="utf-8")
 
         next_hint = "ADVANCE" if task.get("auto_advance") == "Auto-Next on PASS" and task.get("next_task_spec") else "STOP_FOR_HUMAN"
         meta = build_receipt_meta(task, host_id, chosen_engine, "PASS", next_hint)
-        prefix = f"{meta}Completed via `{chosen_engine}` on `{host_id}` (log: `{receipt_path.name}`).\n\n"
+        heal_badge = f" (recovered after {len(attempt_logs)} prior failure(s))" if attempt_logs else ""
+        prefix = f"{meta}Completed via `{chosen_engine}` on `{host_id}`{heal_badge} (log: `{receipt_path.name}`).\n\n"
         max_body = max(400, 1850 - len(prefix) - len(review_note))
-        clipped = output if len(output) <= max_body else ("...(truncated top)...\n" + output[-max_body:])
+        clipped = safe_out if len(safe_out) <= max_body else ("...(truncated top)...\n" + safe_out[-max_body:])
         final_summary = f"{prefix}{clipped}{review_note}"
         ledger.update_status(task, "status:review-ready", "Review Ready", final_summary, pr_url=pr_url)
         ledger.emit_task_event(task, chosen_engine, "PASS", final_summary, pr_url=pr_url)
@@ -1058,6 +1513,7 @@ def main(argv: Optional[List[str]] = None) -> None:
     args = parser.parse_args(argv)
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
+    ensure_standard_tool_paths()
     load_dotenv_files()
     topology = load_topology(pathlib.Path(args.config))
     if args.host not in topology.get("hosts", {}):
@@ -1067,7 +1523,7 @@ def main(argv: Optional[List[str]] = None) -> None:
     ws.mkdir(parents=True, exist_ok=True)
     repos = args.repos or [r.strip() for r in os.environ.get("DISPATCH_WATCH_REPOS", "").split(",") if r.strip()]
 
-    LOG.info("Starting FleetNexus Dispatcher for %s | watching %d repo(s)", args.host, len(repos))
+    LOG.info("Starting FleetNexus Dispatcher v1.2.0 for %s | watching %d repo(s)", args.host, len(repos))
     while True:
         try:
             run_daemon_cycle(args.host, topology, repos, ws, dry_run=args.dry_run)

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "fleet-nexus"
-version = "1.1.0"
+version = "1.2.0"
 description = "FleetNexus (星枢) — Zero-Actions-Cost Multi-Machine, Multi-Agent Orchestration Service, MCP Server & Agent Skill for Gemini Business / Enterprise"
 readme = "README.md"
 license = { text = "MIT" }

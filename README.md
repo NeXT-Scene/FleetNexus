@@ -41,6 +41,7 @@ Built and battle-tested in production by **[NeXT SCENE](https://github.com/NeXT-
 | **Multi-Engine Quota Failover** | Manual switch on `429` | Hard failure on `429` | **3-Tier Auto Cascade** (`Antigravity` → `Helium` → `Codex` → `Hermes`) |
 | **Proactive Push & Chaining** | Passive (waits for user prompt) | Static YAML workflows | **Instant Feishu/Chat Push + Bounded `Auto-Next on PASS` (Max 5 Hops)** |
 | **Confirmation Popups** | Frequent per-tool `Allow` clicks | N/A | **Zero `Allow` popups** via Edge REST state commits |
+| **Self-Healing & Block Telemetry (v1.2)** | Stops dead on local config/MCP/env errors | Manual log hunting & re-runs | **Full-chain continuation + `Auto-Repair Pass` + Codex MCP auto-isolation + scrubbed `[BLOCK_DIAGNOSTIC]` log commit/return** |
 
 ---
 

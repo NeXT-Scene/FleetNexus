@@ -283,6 +283,175 @@ class FleetNexusTestSuite(unittest.TestCase):
         cli_out = json.loads(buf.getvalue())
         self.assertEqual(cli_out["recommended_access"], "Allow")
 
+    def test_14_codex_mcp_transport_crash_auto_heal(self) -> None:
+        from fleet_nexus.dispatcher import is_codex_mcp_transport_error
+
+        mcp_err = (
+            '2026-12-29T04:00:00Z ERROR rmcp::transport::worker: worker quit with fatal: '
+            'Transport channel closed, when Client(HttpRequest("error sending request for url (http://127.0.0.1:9001/mcp)"))'
+        )
+        self.assertTrue(is_codex_mcp_transport_error(mcp_err))
+
+        task = {"title": "Portal UI fix", "prompt": "Fix button color", "engine": "codex"}
+        with tempfile.TemporaryDirectory() as tmp:
+            runner = EngineRunner(pathlib.Path(tmp), "host:mac-studio", self.topology["hosts"]["host:mac-studio"])
+            side_effects = [
+                mock.Mock(returncode=1, stdout="", stderr=mcp_err),
+                mock.Mock(returncode=0, stdout='{"ok":true,"healed":true}', stderr=""),
+            ]
+            with mock.patch("shutil.which", return_value="/usr/local/bin/codex"), \
+                 mock.patch.dict(os.environ, {"FLEET_OPEN_DESKTOP_CLIENT": "0"}), \
+                 mock.patch("subprocess.run", side_effect=side_effects) as m_run:
+                rc, out = runner.run_engine("codex", task, cwd=None)
+                self.assertEqual(rc, 0)
+                self.assertEqual(m_run.call_count, 2)
+                retry_cmd = m_run.call_args_list[1][0][0]
+                self.assertIn("mcp_servers={}", retry_cmd)
+                self.assertIn("auto-heal=mcp_servers_isolated", out)
+
+    def test_15_full_chain_continuation_never_stops_dead_on_first_crash(self) -> None:
+        from fleet_nexus.dispatcher import run_daemon_cycle
+
+        sample_task = {
+            "dedup_key": "notion://demo-task-chain-01",
+            "source": "notion_db",
+            "repo": "",
+            "issue_number": None,
+            "issue_url": None,
+            "notion_page_id": "page-chain-01",
+            "title": "[Gemini] Full-chain continuation test",
+            "prompt": "Run verification",
+            "engine": "antigravity",
+            "cross_review": "none",
+            "workloads": [],
+            "hermes_profile": "default",
+            "work_branch": "fleet/demo-01",
+            "pipeline_id": "",
+            "pipeline_hop": 1,
+            "auto_advance": "Notify Only",
+            "next_task_spec": "",
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = pathlib.Path(tmp)
+            # antigravity crashes with non-quota rc=1, codex missing (127), hermes succeeds (0)!
+            def fake_run_engine(eng: str, task: dict, cwd: object, override_prompt: object = None):
+                if eng == "antigravity":
+                    return (1, "unexpected runtime panic in primary engine")
+                if eng == "codex":
+                    return (127, "codex CLI binary not found")
+                if eng == "hermes":
+                    return (0, "Task completed cleanly via fallback engine.\nsession_id: local-abc123")
+                return (1, "unknown")
+
+            statuses = []
+            with mock.patch.object(DualLedgerClient, "send_heartbeat", return_value={}), \
+                 mock.patch.object(DualLedgerClient, "poll_queued_tasks", return_value=[sample_task]), \
+                 mock.patch.object(DualLedgerClient, "update_status", side_effect=lambda t, gl, ns, sm, pr_url=None: statuses.append((ns, sm))), \
+                 mock.patch.object(DualLedgerClient, "emit_task_event", return_value=[]), \
+                 mock.patch.object(EngineRunner, "run_engine", side_effect=fake_run_engine):
+                run_daemon_cycle("host:linux-gpu", self.topology, [], ws, dry_run=False, max_self_heal_rounds=1)
+
+            final_status, final_summary = statuses[-1]
+            self.assertEqual(final_status, "Review Ready")
+            self.assertIn("Completed via `hermes`", final_summary)
+            self.assertIn("recovered after 2 prior failure(s)", final_summary)
+
+    def test_16_auto_repair_pass_fixes_blocker_and_completes_task(self) -> None:
+        from fleet_nexus.dispatcher import run_daemon_cycle
+
+        sample_task = {
+            "dedup_key": "notion://demo-task-heal-02",
+            "source": "notion_db",
+            "repo": "",
+            "issue_number": None,
+            "issue_url": None,
+            "notion_page_id": "page-heal-02",
+            "title": "[Gemini] Auto-repair pass test",
+            "prompt": "Start preview server",
+            "engine": "antigravity",
+            "cross_review": "none",
+            "workloads": [],
+            "hermes_profile": "default",
+            "work_branch": "fleet/demo-02",
+            "pipeline_id": "",
+            "pipeline_hop": 1,
+            "auto_advance": "Notify Only",
+            "next_task_spec": "",
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = pathlib.Path(tmp)
+            calls = []
+
+            def fake_run_engine(eng: str, task: dict, cwd: object, override_prompt: object = None):
+                calls.append((eng, override_prompt is not None))
+                if override_prompt is not None:
+                    self.assertIn("[FLEETNEXUS AUTO-REPAIR & CONTINUE PASS]", str(override_prompt))
+                    self.assertIn("ModuleNotFoundError: No module named 'fastapi'", str(override_prompt))
+                    return (0, "Installed virtualenv fastapi and started preview HTTP 200.")
+                if eng == "antigravity":
+                    return (1, "ModuleNotFoundError: No module named 'fastapi'")
+                return (127, "not installed")
+
+            statuses = []
+            with mock.patch.object(DualLedgerClient, "send_heartbeat", return_value={}), \
+                 mock.patch.object(DualLedgerClient, "poll_queued_tasks", return_value=[sample_task]), \
+                 mock.patch.object(DualLedgerClient, "update_status", side_effect=lambda t, gl, ns, sm, pr_url=None: statuses.append((ns, sm))), \
+                 mock.patch.object(DualLedgerClient, "emit_task_event", return_value=[]), \
+                 mock.patch.object(EngineRunner, "run_engine", side_effect=fake_run_engine):
+                run_daemon_cycle("host:linux-gpu", self.topology, [], ws, dry_run=False, max_self_heal_rounds=1)
+
+            self.assertEqual(statuses[-1][0], "Review Ready")
+            self.assertIn("[auto-repair-pass via=antigravity", statuses[-1][1])
+            self.assertTrue(any(is_repair for _, is_repair in calls))
+
+    def test_17_block_diagnostic_log_saved_scrubbed_and_returned(self) -> None:
+        from fleet_nexus.dispatcher import run_daemon_cycle
+
+        sample_task = {
+            "dedup_key": "notion://demo-task-block-03",
+            "source": "notion_db",
+            "repo": "",
+            "issue_number": None,
+            "issue_url": None,
+            "notion_page_id": "page-block-03",
+            "title": "[Gemini] Unresolvable hardware block telemetry test",
+            "prompt": "Access physical USB dongle",
+            "engine": "antigravity",
+            "cross_review": "none",
+            "workloads": [],
+            "hermes_profile": "default",
+            "work_branch": "fleet/demo-03",
+            "pipeline_id": "",
+            "pipeline_hop": 1,
+            "auto_advance": "Notify Only",
+            "next_task_spec": "",
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = pathlib.Path(tmp)
+
+            def fake_fail(eng: str, task: dict, cwd: object, override_prompt: object = None):
+                return (2, "USB hardware dongle missing; token sk-1234567890abcdefghij must be redacted")
+
+            statuses = []
+            appended_blocks = []
+            with mock.patch.object(DualLedgerClient, "send_heartbeat", return_value={}), \
+                 mock.patch.object(DualLedgerClient, "poll_queued_tasks", return_value=[sample_task]), \
+                 mock.patch.object(DualLedgerClient, "update_status", side_effect=lambda t, gl, ns, sm, pr_url=None: statuses.append((ns, sm))), \
+                 mock.patch.object(DualLedgerClient, "append_diagnostic_log_to_notion", side_effect=lambda t, lp, dt_txt, pushed_branch_url=None: appended_blocks.append((lp, dt_txt)) or True), \
+                 mock.patch.object(DualLedgerClient, "emit_task_event", return_value=[]), \
+                 mock.patch.object(EngineRunner, "run_engine", side_effect=fake_fail):
+                run_daemon_cycle("host:linux-gpu", self.topology, [], ws, dry_run=False, max_self_heal_rounds=1)
+
+            final_status, final_summary = statuses[-1]
+            self.assertEqual(final_status, "Blocked")
+            self.assertIn("[BLOCK_DIAGNOSTIC]", final_summary)
+            self.assertIn("sk-[REDACTED]", final_summary)
+            self.assertNotIn("sk-1234567890abcdefghij", final_summary)
+            self.assertEqual(len(appended_blocks), 1)
+            saved_log_path = appended_blocks[0][0]
+            self.assertTrue(saved_log_path.is_file())
+            self.assertIn("sk-[REDACTED]", saved_log_path.read_text(encoding="utf-8"))
+
 
 if __name__ == "__main__":
     unittest.main()
