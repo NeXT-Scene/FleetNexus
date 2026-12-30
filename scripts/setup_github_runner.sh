@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# FleetNexus — Idempotent GitHub Actions Self-Hosted Runner Provisioner
+# FleetNexus — Idempotent GitHub Actions Self-Hosted Runner Provisioner (v1.3.3)
 # Supports macOS (osx-x64 Intel / osx-arm64 Apple Silicon) & Linux (x64 / arm64)
 #
 # Key Features:
@@ -9,9 +9,10 @@
 #      with seamless Repo-level fallback (`/repos/<ORG>/<REPO>/actions/runners/registration-token`)
 #      when the local `gh` token has `repo`+`workflow` scopes without `admin:org`.
 #   3. Safe 24x7 operation on older Intel Macs (e.g., 2016 MacBook Pro 16 GB):
-#      - Single-job lock serialization across multi-repo listeners
+#      - Single-job lock serialization across multi-repo listeners (`/tmp/fleetnexus-runner-slot.lock`)
 #      - Post-job `_work` disk-space guard (<20 GiB free triggers automatic cache prune)
-#      - macOS LaunchAgent PATH injection (`/opt/homebrew/bin:/usr/local/bin`) & AC sleep hint
+#      - Headless-SSH listener fallback (`nohup ./run.sh`) when macOS Aqua `launchctl`
+#        or non-interactive `sudo -n` prevents `svc.sh` from starting immediately.
 # ==============================================================================
 set -euo pipefail
 
@@ -79,6 +80,7 @@ fi
 
 PKG_PLATFORM="$(echo "$EVAL_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin)["eval"]["runner_package_platform"])')"
 REC_LABELS="$(echo "$EVAL_JSON" | python3 -c 'import json,sys; print(",".join(json.load(sys.stdin)["eval"]["recommended_labels"]))')"
+MAX_PARALLEL="$(echo "$EVAL_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin)["eval"].get("max_parallel_jobs", 1))')"
 FINAL_LABELS="${EXTRA_LABELS:-$REC_LABELS}"
 
 if [[ "$DRY_RUN" == "true" ]]; then
@@ -90,11 +92,36 @@ command -v gh >/dev/null 2>&1 || { echo "ERROR: gh CLI is required and must be a
 
 mkdir -p "${BASE_DIR}/_cache" "${BASE_DIR}/_hooks"
 
-# Post-job hook: prune stale temp/npm/build directories if free disk drops under 20 GiB
+# Pre-job hook: serialize concurrent multi-repo listeners on single-concurrency Tier-2 hosts (e.g. mac16)
+START_HOOK_SCRIPT="${BASE_DIR}/_hooks/job-started-lock.sh"
+cat > "${START_HOOK_SCRIPT}" <<'STARTHOOK'
+#!/usr/bin/env bash
+set -u
+LOCK_DIR="/tmp/fleetnexus-runner-slot.lock"
+WAITED=0
+while ! mkdir "${LOCK_DIR}" 2>/dev/null; do
+  if [[ -f "${LOCK_DIR}/pid" ]]; then
+    HOLDER_PID="$(cat "${LOCK_DIR}/pid" 2>/dev/null || true)"
+    if [[ -n "${HOLDER_PID}" ]] && ! kill -0 "${HOLDER_PID}" 2>/dev/null; then
+      rm -rf "${LOCK_DIR}" 2>/dev/null || true
+      continue
+    fi
+  fi
+  (( WAITED >= 600 )) && break
+  sleep 2
+  WAITED=$((WAITED + 2))
+done
+echo "${PPID:-$$}" > "${LOCK_DIR}/pid" 2>/dev/null || true
+exit 0
+STARTHOOK
+chmod +x "${START_HOOK_SCRIPT}"
+
+# Post-job hook: release single-job lock & prune stale caches if free disk drops under 20 GiB
 HOOK_SCRIPT="${BASE_DIR}/_hooks/job-completed-cleanup.sh"
 cat > "${HOOK_SCRIPT}" <<'HOOK'
 #!/usr/bin/env bash
 set -u
+rm -rf "/tmp/fleetnexus-runner-slot.lock" 2>/dev/null || true
 FREE_KB="$(df -k "${HOME}" | awk 'NR==2 {print $4}')"
 # 20 GiB = 20971520 KB
 if [[ -n "${FREE_KB}" && "${FREE_KB}" -lt 20971520 ]]; then
@@ -103,6 +130,7 @@ if [[ -n "${FREE_KB}" && "${FREE_KB}" -lt 20971520 ]]; then
     rm -rf "${GITHUB_WORKSPACE}/node_modules/.cache" "${GITHUB_WORKSPACE}/.lighthouseci" "${GITHUB_WORKSPACE}/playwright-report" 2>/dev/null || true
   fi
 fi
+exit 0
 HOOK
 chmod +x "${HOOK_SCRIPT}"
 
@@ -119,6 +147,11 @@ if [[ ! -s "${TARBALL}" ]]; then
   mv "${TARBALL}.tmp" "${TARBALL}"
 fi
 
+listener_running_for_dir() {
+  local dir="$1"
+  ps ax -o command= 2>/dev/null | grep -F "${dir}" | grep -E "Runner\.Listener|run\.sh|runsvc\.sh" | grep -v grep >/dev/null 2>&1
+}
+
 install_instance() {
   local target_url="$1"
   local reg_token="$2"
@@ -131,12 +164,15 @@ install_instance() {
     tar -xzf "${TARBALL}" -C "${inst_dir}"
   fi
 
-  # Inject PATH + cleanup hook into runner .env
-  cat > "${inst_dir}/.env" <<ENVEOF
-PATH=/opt/homebrew/bin:/usr/local/bin:${HOME}/.local/bin:/usr/bin:/bin:/usr/sbin:/sbin
-ACTIONS_RUNNER_HOOK_JOB_COMPLETED=${HOOK_SCRIPT}
-LANG=en_US.UTF-8
-ENVEOF
+  # Inject PATH + lifecycle hooks into runner .env
+  {
+    echo "PATH=/opt/homebrew/bin:/usr/local/bin:${HOME}/.local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+    if [[ "${MAX_PARALLEL}" -le 1 ]]; then
+      echo "ACTIONS_RUNNER_HOOK_JOB_STARTED=${START_HOOK_SCRIPT}"
+    fi
+    echo "ACTIONS_RUNNER_HOOK_JOB_COMPLETED=${HOOK_SCRIPT}"
+    echo "LANG=en_US.UTF-8"
+  } > "${inst_dir}/.env"
 
   if [[ ! -f "${inst_dir}/.runner" ]]; then
     rm -f "${inst_dir}/.credentials" "${inst_dir}/.credentials_rsaparams" 2>/dev/null || true
@@ -149,7 +185,7 @@ ENVEOF
         --name "${runner_name}" \
         --labels "${FINAL_LABELS}" \
         --work "_work" \
-        --replace
+        --replace </dev/null
     )
   else
     echo "Runner '${runner_name}' already configured at ${inst_dir}."
@@ -159,15 +195,32 @@ ENVEOF
   (
     cd "${inst_dir}"
     if [[ "$(uname -s)" == "Darwin" ]]; then
+      mkdir -p "${HOME}/Library/LaunchAgents"
       ./svc.sh install </dev/null >/dev/null 2>&1 || true
       ./svc.sh start </dev/null >/dev/null 2>&1 || true
-      ./svc.sh status </dev/null || true
     else
-      sudo -n ./svc.sh install "${USER}" </dev/null >/dev/null 2>&1 || ./svc.sh install "${USER}" </dev/null >/dev/null 2>&1 || true
-      sudo -n ./svc.sh start </dev/null >/dev/null 2>&1 || ./svc.sh start </dev/null >/dev/null 2>&1 || true
-      sudo -n ./svc.sh status </dev/null || true
+      sudo -n ./svc.sh install "${USER}" </dev/null >/dev/null 2>&1 || true
+      sudo -n ./svc.sh start </dev/null >/dev/null 2>&1 || true
     fi
   )
+
+  sleep 2
+  if listener_running_for_dir "${inst_dir}"; then
+    echo "  [OK] Service listener active for '${runner_name}'."
+  else
+    echo "  [Fallback] Starting detached background listener (nohup run.sh) for '${runner_name}'..."
+    if [[ "${MAX_PARALLEL}" -le 1 ]]; then
+      nohup nice -n 10 "${inst_dir}/run.sh" >> "${inst_dir}/runner-nohup.log" 2>&1 </dev/null &
+    else
+      nohup "${inst_dir}/run.sh" >> "${inst_dir}/runner-nohup.log" 2>&1 </dev/null &
+    fi
+    sleep 2
+    if listener_running_for_dir "${inst_dir}"; then
+      echo "  [OK] Detached listener online for '${runner_name}'."
+    else
+      echo "  [WARN] Listener for '${runner_name}' did not stay up; inspect ${inst_dir}/runner-nohup.log" >&2
+    fi
+  fi
 }
 
 extract_reg_token() {
