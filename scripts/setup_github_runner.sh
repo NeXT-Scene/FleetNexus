@@ -158,11 +158,13 @@ ENVEOF
   (
     cd "${inst_dir}"
     if [[ "$(uname -s)" == "Darwin" ]]; then
-      ./svc.sh install || true
-      ./svc.sh start || ./svc.sh status || true
+      ./svc.sh install </dev/null >/dev/null 2>&1 || true
+      ./svc.sh start </dev/null >/dev/null 2>&1 || true
+      ./svc.sh status </dev/null || true
     else
-      sudo ./svc.sh install "${USER}" || true
-      sudo ./svc.sh start || sudo ./svc.sh status || true
+      sudo -n ./svc.sh install "${USER}" </dev/null >/dev/null 2>&1 || ./svc.sh install "${USER}" </dev/null >/dev/null 2>&1 || true
+      sudo -n ./svc.sh start </dev/null >/dev/null 2>&1 || ./svc.sh start </dev/null >/dev/null 2>&1 || true
+      sudo -n ./svc.sh status </dev/null || true
     fi
   )
 }

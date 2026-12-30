@@ -1104,14 +1104,19 @@ class EngineRunner:
             self._open_desktop_client_nonblocking("codex", cwd)
             agy_assist = task.get("engine") == "antigravity" and task.get("codex_role") == "assist"
             codex_model = self.select_codex_model(task, as_cross_review=False, agy_primary=agy_assist)
-            codex_cmd = ["codex", "exec", "-m", codex_model, "--json"]
+            codex_cmd = [
+                "codex", "exec", "-m", codex_model, "--json",
+                "--full-auto", "-c", 'approval_policy="never"',
+            ]
             if cwd is None:
                 codex_cmd.append("--skip-git-repo-check")
             codex_cmd.append(full_prompt)
             rc, combined = self._run_subprocess_bounded(codex_cmd, cwd=cwd, timeout_sec=self.engine_timeout_sec)
 
             # Intra-engine Auto-Heal #1: Bypass broken user MCP servers (e.g. dead localhost MCP or expired Figma OAuth)
+            mcp_isolated = False
             if rc != 0 and is_codex_mcp_transport_error(combined):
+                mcp_isolated = True
                 heal_cmd = [
                     "codex", "exec", "-m", codex_model, "--json",
                     "--full-auto", "-c", 'approval_policy="never"', "-c", "mcp_servers={}",
@@ -1119,20 +1124,22 @@ class EngineRunner:
                 if cwd is None:
                     heal_cmd.append("--skip-git-repo-check")
                 heal_cmd.append(full_prompt)
-                rc_h, combined_h = self._run_subprocess_bounded(heal_cmd, cwd=cwd, timeout_sec=self.engine_timeout_sec)
-                return (
-                    rc_h,
-                    f"[codex model={codex_model} auto-heal=mcp_servers_isolated]\n{combined_h}",
-                )
+                rc, combined = self._run_subprocess_bounded(heal_cmd, cwd=cwd, timeout_sec=self.engine_timeout_sec)
 
-            # Intra-engine Auto-Heal #2: Fallback to default configured model if custom model slug rejected
-            if rc != 0 and "model" in combined.lower() and ("not found" in combined.lower() or "invalid" in combined.lower()):
-                fb_cmd = ["codex", "exec", "--json", "-c", "mcp_servers={}"] + (
-                    ["--skip-git-repo-check"] if cwd is None else []
-                ) + [full_prompt]
+            # Intra-engine Auto-Heal #2: Fallback to account default model if custom model slug rejected (e.g. ChatGPT OAuth model_not_found)
+            low_out = combined.lower()
+            if rc != 0 and "model" in low_out and (
+                "not found" in low_out or "model_not_found" in low_out or "not supported" in low_out or "invalid" in low_out
+            ):
+                fb_cmd = [
+                    "codex", "exec", "--json",
+                    "--full-auto", "-c", 'approval_policy="never"', "-c", "mcp_servers={}",
+                ] + (["--skip-git-repo-check"] if cwd is None else []) + [full_prompt]
                 rc2, combined2 = self._run_subprocess_bounded(fb_cmd, cwd=cwd, timeout_sec=self.engine_timeout_sec)
-                return (rc2, combined2)
-            return (rc, f"[codex model={codex_model}]\n{combined}")
+                return (rc2, f"[codex model=default auto-heal=model_fallback]\n{combined2}")
+
+            tag = f"[codex model={codex_model}{' auto-heal=mcp_servers_isolated' if mcp_isolated else ''}]"
+            return (rc, f"{tag}\n{combined}")
 
         if engine == "hermes":
             hermes_bin = shutil.which("hermes") or str(pathlib.Path.home() / ".hermes" / "hermes-agent" / "venv" / "bin" / "hermes")
