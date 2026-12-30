@@ -139,6 +139,7 @@ LANG=en_US.UTF-8
 ENVEOF
 
   if [[ ! -f "${inst_dir}/.runner" ]]; then
+    rm -f "${inst_dir}/.credentials" "${inst_dir}/.credentials_rsaparams" 2>/dev/null || true
     echo "Configuring runner '${runner_name}' -> ${target_url} [${FINAL_LABELS}]..."
     (
       cd "${inst_dir}"
@@ -169,14 +170,22 @@ ENVEOF
   )
 }
 
+extract_reg_token() {
+  local endpoint="$1"
+  local raw=""
+  if raw="$(gh api -X POST "${endpoint}" 2>/dev/null)"; then
+    printf '%s' "${raw}" | python3 -c 'import json,sys; d=json.load(sys.stdin); t=d.get("token") or ""; print(t if isinstance(t,str) and len(t)>10 else "")' 2>/dev/null || true
+  fi
+}
+
 echo "==> [3/5] Attempting Organization-level runner registration on '${ORG}'..."
-ORG_TOKEN="$(gh api -X POST "/orgs/${ORG}/actions/runners/registration-token" --jq '.token' 2>/dev/null || true)"
+ORG_TOKEN="$(extract_reg_token "/orgs/${ORG}/actions/runners/registration-token")"
 
 if [[ -n "${ORG_TOKEN}" ]]; then
   echo "Organization registration token acquired! Provisioning unified org runner..."
   install_instance "https://github.com/${ORG}" "${ORG_TOKEN}" "org-${ORG}"
 else
-  echo "Note: Local token lacks 'admin:org' scope; falling back to repository-level registration via 'repo' scope..."
+  echo "Note: Token lacks 'admin:org' scope; falling back to repository-level registration via 'repo' scope..."
   if [[ -z "${REPOS_CSV}" ]]; then
     echo "ERROR: Org registration unavailable and --repos was not provided for repo-level fallback." >&2
     exit 3
@@ -185,7 +194,11 @@ else
   for rp in "${REPO_ARR[@]}"; do
     rp="$(echo "$rp" | xargs)"
     [[ -z "$rp" ]] && continue
-    R_TOK="$(gh api -X POST "/repos/${ORG}/${rp}/actions/runners/registration-token" --jq '.token')"
+    R_TOK="$(extract_reg_token "/repos/${ORG}/${rp}/actions/runners/registration-token")"
+    if [[ -z "${R_TOK}" ]]; then
+      echo "ERROR: Could not acquire registration token for ${ORG}/${rp} (check 'repo' scope on gh auth status)." >&2
+      exit 4
+    fi
     install_instance "https://github.com/${ORG}/${rp}" "${R_TOK}" "repo-${rp}"
   done
 fi
