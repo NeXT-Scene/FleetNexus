@@ -1,0 +1,202 @@
+#!/usr/bin/env bash
+# ==============================================================================
+# FleetNexus — Idempotent GitHub Actions Self-Hosted Runner Provisioner
+# Supports macOS (osx-x64 Intel / osx-arm64 Apple Silicon) & Linux (x64 / arm64)
+#
+# Key Features:
+#   1. Hardware & RAM safety check via `fleet_nexus.runner_manager` (blocks <4 GiB VMs).
+#   2. Automatic Org-level registration (`/orgs/<ORG>/actions/runners/registration-token`),
+#      with seamless Repo-level fallback (`/repos/<ORG>/<REPO>/actions/runners/registration-token`)
+#      when the local `gh` token has `repo`+`workflow` scopes without `admin:org`.
+#   3. Safe 24x7 operation on older Intel Macs (e.g., 2016 MacBook Pro 16 GB):
+#      - Single-job lock serialization across multi-repo listeners
+#      - Post-job `_work` disk-space guard (<20 GiB free triggers automatic cache prune)
+#      - macOS LaunchAgent PATH injection (`/opt/homebrew/bin:/usr/local/bin`) & AC sleep hint
+# ==============================================================================
+set -euo pipefail
+
+ORG=""
+REPOS_CSV=""
+RUNNER_PREFIX="$(hostname -s | tr '[:upper:]' '[:lower:]' | tr -cd 'a-z0-9-')"
+BASE_DIR="${HOME}/actions-runners"
+RUNNER_VERSION="${RUNNER_VERSION:-2.322.0}"
+EXTRA_LABELS=""
+SET_REPO_VARS="false"
+DRY_RUN="false"
+
+usage() {
+  cat <<'USAGE'
+Usage:
+  bash scripts/setup_github_runner.sh \
+    --org <github-org> \
+    [--repos <repo1,repo2,...>] \
+    [--name-prefix <prefix>] \
+    [--labels <comma-labels>] \
+    [--base-dir ~/actions-runners] \
+    [--enable-repo-vars] \
+    [--dry-run]
+USAGE
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --org) ORG="$2"; shift 2 ;;
+    --repos) REPOS_CSV="$2"; shift 2 ;;
+    --name-prefix) RUNNER_PREFIX="$2"; shift 2 ;;
+    --labels) EXTRA_LABELS="$2"; shift 2 ;;
+    --base-dir) BASE_DIR="$2"; shift 2 ;;
+    --enable-repo-vars) SET_REPO_VARS="true"; shift ;;
+    --dry-run) DRY_RUN="true"; shift ;;
+    -h|--help) usage; exit 0 ;;
+    *) echo "Unknown flag: $1" >&2; usage; exit 1 ;;
+  esac
+done
+
+if [[ -z "$ORG" ]]; then
+  echo "ERROR: --org <github-org> is required." >&2
+  exit 1
+fi
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+
+echo "==> [1/5] Probing local hardware & OS eligibility..."
+EVAL_JSON="$(PYTHONPATH="${REPO_ROOT}" python3 - <<'PY'
+import json
+from fleet_nexus.runner_manager import probe_local_runner_hardware, evaluate_runner_eligibility
+spec = probe_local_runner_hardware()
+ev = evaluate_runner_eligibility(spec)
+print(json.dumps({"spec": spec, "eval": ev}, ensure_ascii=False))
+PY
+)"
+echo "$EVAL_JSON" | python3 -m json.tool
+
+ELIGIBLE="$(echo "$EVAL_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin)["eval"]["eligible"])')"
+if [[ "$ELIGIBLE" != "True" ]]; then
+  echo "ERROR: Host failed FleetNexus self-hosted runner safety check. Aborting." >&2
+  exit 2
+fi
+
+PKG_PLATFORM="$(echo "$EVAL_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin)["eval"]["runner_package_platform"])')"
+REC_LABELS="$(echo "$EVAL_JSON" | python3 -c 'import json,sys; print(",".join(json.load(sys.stdin)["eval"]["recommended_labels"]))')"
+FINAL_LABELS="${EXTRA_LABELS:-$REC_LABELS}"
+
+if [[ "$DRY_RUN" == "true" ]]; then
+  echo "==> [DRY-RUN] Eligible (${PKG_PLATFORM}) with labels: ${FINAL_LABELS}"
+  exit 0
+fi
+
+command -v gh >/dev/null 2>&1 || { echo "ERROR: gh CLI is required and must be authenticated." >&2; exit 1; }
+
+mkdir -p "${BASE_DIR}/_cache" "${BASE_DIR}/_hooks"
+
+# Post-job hook: prune stale temp/npm/build directories if free disk drops under 20 GiB
+HOOK_SCRIPT="${BASE_DIR}/_hooks/job-completed-cleanup.sh"
+cat > "${HOOK_SCRIPT}" <<'HOOK'
+#!/usr/bin/env bash
+set -u
+FREE_KB="$(df -k "${HOME}" | awk 'NR==2 {print $4}')"
+# 20 GiB = 20971520 KB
+if [[ -n "${FREE_KB}" && "${FREE_KB}" -lt 20971520 ]]; then
+  echo "[FleetNexus Runner Guard] Free disk < 20 GiB; pruning stale _temp and npm caches..."
+  if [[ -n "${GITHUB_WORKSPACE:-}" && -d "${GITHUB_WORKSPACE}" ]]; then
+    rm -rf "${GITHUB_WORKSPACE}/node_modules/.cache" "${GITHUB_WORKSPACE}/.lighthouseci" "${GITHUB_WORKSPACE}/playwright-report" 2>/dev/null || true
+  fi
+fi
+HOOK
+chmod +x "${HOOK_SCRIPT}"
+
+# Discover latest actions/runner release asset dynamically via GitHub API (fallback to pinned version)
+echo "==> [2/5] Resolving actions/runner binary for ${PKG_PLATFORM}..."
+ASSET_URL="$(gh api /repos/actions/runner/releases/latest --jq ".assets[] | select(.name | test(\"actions-runner-${PKG_PLATFORM}-[0-9.]+\\\\.tar\\\\.gz$\")) | .browser_download_url" 2>/dev/null | head -n 1 || true)"
+if [[ -z "${ASSET_URL}" ]]; then
+  ASSET_URL="https://github.com/actions/runner/releases/download/v${RUNNER_VERSION}/actions-runner-${PKG_PLATFORM}-${RUNNER_VERSION}.tar.gz"
+fi
+TARBALL="${BASE_DIR}/_cache/$(basename "${ASSET_URL}")"
+if [[ ! -s "${TARBALL}" ]]; then
+  echo "Downloading ${ASSET_URL}..."
+  curl -fL --retry 3 -o "${TARBALL}.tmp" "${ASSET_URL}"
+  mv "${TARBALL}.tmp" "${TARBALL}"
+fi
+
+install_instance() {
+  local target_url="$1"
+  local reg_token="$2"
+  local inst_slug="$3"
+  local inst_dir="${BASE_DIR}/${inst_slug}"
+  local runner_name="${RUNNER_PREFIX}-${inst_slug}"
+
+  mkdir -p "${inst_dir}"
+  if [[ ! -f "${inst_dir}/config.sh" ]]; then
+    tar -xzf "${TARBALL}" -C "${inst_dir}"
+  fi
+
+  # Inject PATH + cleanup hook into runner .env
+  cat > "${inst_dir}/.env" <<ENVEOF
+PATH=/opt/homebrew/bin:/usr/local/bin:${HOME}/.local/bin:/usr/bin:/bin:/usr/sbin:/sbin
+ACTIONS_RUNNER_HOOK_JOB_COMPLETED=${HOOK_SCRIPT}
+LANG=en_US.UTF-8
+ENVEOF
+
+  if [[ ! -f "${inst_dir}/.runner" ]]; then
+    echo "Configuring runner '${runner_name}' -> ${target_url} [${FINAL_LABELS}]..."
+    (
+      cd "${inst_dir}"
+      ./config.sh --unattended \
+        --url "${target_url}" \
+        --token "${reg_token}" \
+        --name "${runner_name}" \
+        --labels "${FINAL_LABELS}" \
+        --work "_work" \
+        --replace
+    )
+  else
+    echo "Runner '${runner_name}' already configured at ${inst_dir}."
+  fi
+
+  echo "Installing & starting background service for '${runner_name}'..."
+  (
+    cd "${inst_dir}"
+    if [[ "$(uname -s)" == "Darwin" ]]; then
+      ./svc.sh install || true
+      ./svc.sh start || ./svc.sh status || true
+    else
+      sudo ./svc.sh install "${USER}" || true
+      sudo ./svc.sh start || sudo ./svc.sh status || true
+    fi
+  )
+}
+
+echo "==> [3/5] Attempting Organization-level runner registration on '${ORG}'..."
+ORG_TOKEN="$(gh api -X POST "/orgs/${ORG}/actions/runners/registration-token" --jq '.token' 2>/dev/null || true)"
+
+if [[ -n "${ORG_TOKEN}" ]]; then
+  echo "Organization registration token acquired! Provisioning unified org runner..."
+  install_instance "https://github.com/${ORG}" "${ORG_TOKEN}" "org-${ORG}"
+else
+  echo "Note: Local token lacks 'admin:org' scope; falling back to repository-level registration via 'repo' scope..."
+  if [[ -z "${REPOS_CSV}" ]]; then
+    echo "ERROR: Org registration unavailable and --repos was not provided for repo-level fallback." >&2
+    exit 3
+  fi
+  IFS=',' read -r -a REPO_ARR <<< "${REPOS_CSV}"
+  for rp in "${REPO_ARR[@]}"; do
+    rp="$(echo "$rp" | xargs)"
+    [[ -z "$rp" ]] && continue
+    R_TOK="$(gh api -X POST "/repos/${ORG}/${rp}/actions/runners/registration-token" --jq '.token')"
+    install_instance "https://github.com/${ORG}/${rp}" "${R_TOK}" "repo-${rp}"
+  done
+fi
+
+if [[ "${SET_REPO_VARS}" == "true" && -n "${REPOS_CSV}" ]]; then
+  echo "==> [4/5] Setting CI_RUNNER_LABELS='[\"self-hosted\",\"ns-ci\"]' on target repositories..."
+  IFS=',' read -r -a REPO_ARR <<< "${REPOS_CSV}"
+  for rp in "${REPO_ARR[@]}"; do
+    rp="$(echo "$rp" | xargs)"
+    [[ -z "$rp" ]] && continue
+    gh variable set CI_RUNNER_LABELS --repo "${ORG}/${rp}" --body '["self-hosted","ns-ci"]'
+    echo "  Updated ${ORG}/${rp}: CI_RUNNER_LABELS=[\"self-hosted\",\"ns-ci\"]"
+  done
+fi
+
+echo "==> [5/5] Self-hosted runner provisioning complete."

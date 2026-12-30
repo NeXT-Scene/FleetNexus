@@ -22,7 +22,7 @@ import shutil
 import sys
 from typing import List, Optional
 
-from fleet_nexus import __version__, dispatcher, gemini_governance, mcp_server
+from fleet_nexus import __version__, dispatcher, gemini_governance, mcp_server, runner_manager
 
 
 def cmd_doctor(config_path: pathlib.Path) -> int:
@@ -97,11 +97,24 @@ def main(argv: Optional[List[str]] = None) -> None:
     p_daemon.add_argument("--interval", type=int, default=30)
     p_daemon.add_argument("--dry-run", action="store_true")
 
+    p_runner = sub.add_parser("runner-doctor", help="Probe local hardware eligibility for GitHub Actions self-hosted runner & audit workflow YAML")
+    p_runner.add_argument("--audit-workflows", default="", help="Optional directory containing .github/workflows/*.yml to audit")
+
     args = parser.parse_args(argv)
     cfg = pathlib.Path(args.config)
 
     if args.subcommand == "doctor":
         sys.exit(cmd_doctor(cfg))
+    if args.subcommand == "runner-doctor":
+        spec = runner_manager.probe_local_runner_hardware()
+        ev = runner_manager.evaluate_runner_eligibility(spec)
+        audits = []
+        if args.audit_workflows:
+            wf_dir = pathlib.Path(args.audit_workflows)
+            for p in sorted(wf_dir.glob("*.y*ml")):
+                audits.append(runner_manager.audit_workflow_yaml(p.read_text(encoding="utf-8", errors="ignore"), p.name))
+        print(json.dumps({"hardware": spec, "eligibility": ev, "workflow_audits": audits}, ensure_ascii=False, indent=2))
+        return
     if args.subcommand == "route":
         srv = mcp_server.FleetNexusMCPServer(cfg)
         print(json.dumps(srv.call_tool("fleet_recommend_route", {"task_description": args.query}), ensure_ascii=False, indent=2))

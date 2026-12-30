@@ -23,7 +23,7 @@ import subprocess
 import sys
 from typing import Any, Dict, List, Optional
 
-from fleet_nexus import __version__, gemini_governance
+from fleet_nexus import __version__, gemini_governance, runner_manager
 from fleet_nexus.dispatcher import (
     DualLedgerClient,
     FleetPolicyEngine,
@@ -149,6 +149,23 @@ MCP_TOOLS: List[Dict[str, Any]] = [
                     "type": "array",
                     "items": {"type": "string"},
                     "description": "Optional list of owned GitHub orgs/usernames when clearing pending cards.",
+                },
+            },
+        },
+    },
+    {
+        "name": "fleet_runner_hardware_audit",
+        "description": "Evaluate local or custom machine specs (CPU, RAM, disk, macOS/Linux version) for GitHub Actions self-hosted runner eligibility, safe concurrency labels, and optional workflow YAML minute-burn anti-patterns.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "custom_spec": {
+                    "type": "object",
+                    "description": "Optional machine spec override (`os_family`, `os`, `os_version`, `arch`, `cpu_cores`, `ram_gib`, `free_disk_gib`, `docker_daemon_ready`). Probes local machine when omitted.",
+                },
+                "workflow_yaml": {
+                    "type": "string",
+                    "description": "Optional GitHub Actions workflow YAML text to audit for 2x/10x OS multipliers, micro-job rounding waste, and missing concurrency.",
                 },
             },
         },
@@ -308,6 +325,14 @@ class FleetNexusMCPServer:
                 connector=connector,
                 allow_merge_pr=allow_merge_pr,
             )
+
+        if name == "fleet_runner_hardware_audit":
+            spec = arguments.get("custom_spec") or runner_manager.probe_local_runner_hardware()
+            ev = runner_manager.evaluate_runner_eligibility(spec)
+            wf_audit = None
+            if arguments.get("workflow_yaml"):
+                wf_audit = runner_manager.audit_workflow_yaml(arguments["workflow_yaml"])
+            return {"spec": spec, "eligibility": ev, "workflow_audit": wf_audit}
 
         raise ValueError(f"Unknown tool: {name}")
 

@@ -453,6 +453,92 @@ class FleetNexusTestSuite(unittest.TestCase):
             self.assertIn("sk-[REDACTED]", saved_log_path.read_text(encoding="utf-8"))
 
 
+class RunnerManagerTests(unittest.TestCase):
+    def test_older_intel_mac_16gb_classified_as_tier2_lite_runner(self) -> None:
+        from fleet_nexus import runner_manager
+
+        mac16_spec = {
+            "os": "macos",
+            "os_family": "darwin",
+            "os_version": "12.7.6",
+            "arch": "x64",
+            "cpu_model": "Intel(R) Core(TM) i7-6820HQ CPU @ 2.70GHz",
+            "cpu_cores": 8,
+            "ram_gib": 16.0,
+            "free_disk_gib": 120.0,
+            "docker_daemon_ready": False,
+        }
+        res = runner_manager.evaluate_runner_eligibility(mac16_spec)
+        self.assertTrue(res["eligible"])
+        self.assertEqual(res["tier"], "tier2_always_on_lite")
+        self.assertEqual(res["runner_package_platform"], "osx-x64")
+        self.assertEqual(res["max_parallel_jobs"], 1)
+        self.assertIn("ns-ci", res["recommended_labels"])
+        self.assertIn("docker-container-actions", res["blocked_workloads"])
+        self.assertIn("lighthouse-cpu-throttled-score-gates", res["blocked_workloads"])
+
+    def test_low_ram_2gb_vm_blocked_to_prevent_oom(self) -> None:
+        from fleet_nexus import runner_manager
+
+        tiny_vm = {
+            "os": "ubuntu",
+            "os_family": "linux",
+            "os_version": "22.04",
+            "arch": "x64",
+            "cpu_cores": 2,
+            "ram_gib": 2.0,
+            "free_disk_gib": 15.0,
+            "docker_daemon_ready": False,
+        }
+        res = runner_manager.evaluate_runner_eligibility(tiny_vm)
+        self.assertFalse(res["eligible"])
+        self.assertEqual(res["tier"], "ineligible")
+
+    def test_linux_workstation_classified_as_tier1_full(self) -> None:
+        from fleet_nexus import runner_manager
+
+        linux_ws = {
+            "os": "ubuntu",
+            "os_family": "linux",
+            "os_version": "24.04",
+            "arch": "x64",
+            "cpu_cores": 16,
+            "ram_gib": 32.0,
+            "free_disk_gib": 200.0,
+            "docker_daemon_ready": True,
+        }
+        res = runner_manager.evaluate_runner_eligibility(linux_ws)
+        self.assertTrue(res["eligible"])
+        self.assertEqual(res["tier"], "tier1_full_linux")
+        self.assertIn("ns-docker", res["recommended_labels"])
+        self.assertIn("ns-browser", res["recommended_labels"])
+
+    def test_workflow_yaml_auditor_catches_2x_windows_and_microjobs(self) -> None:
+        from fleet_nexus import runner_manager
+
+        sample_wf = """name: Bad CI
+on:
+  push:
+  pull_request:
+jobs:
+  j1:
+    runs-on: windows-latest
+  j2:
+    runs-on: ubuntu-latest
+  j3:
+    runs-on: ubuntu-latest
+  j4:
+    runs-on: ubuntu-latest
+"""
+        audit = runner_manager.audit_workflow_yaml(sample_wf, "ci.yml")
+        codes = {f["code"] for f in audit["findings"]}
+        self.assertIn("OS_MULTIPLIER_2X_WINDOWS", codes)
+        self.assertIn("MISSING_CONCURRENCY_CANCEL", codes)
+        self.assertIn("DUPLICATE_PUSH_AND_PR_TRIGGER", codes)
+        self.assertIn("FRAGMENTED_MICRO_JOBS", codes)
+
+
 if __name__ == "__main__":
     unittest.main()
+
 
