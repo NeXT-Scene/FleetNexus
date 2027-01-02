@@ -975,23 +975,45 @@ class EngineRunner:
         timeout_sec: int,
         env: Optional[Dict[str, str]] = None,
     ) -> Tuple[int, str]:
-        try:
-            proc = subprocess.run(
+        import signal
+        import tempfile
+
+        with tempfile.TemporaryFile() as out_f, tempfile.TemporaryFile() as err_f:
+            proc = subprocess.Popen(
                 cmd,
                 cwd=str(cwd) if cwd else None,
                 env=env,
                 stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                timeout=timeout_sec,
+                stdout=out_f,
+                stderr=err_f,
+                start_new_session=(os.name != "nt"),
             )
-            combined = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
-            return (proc.returncode, combined)
-        except subprocess.TimeoutExpired as exc:
-            out_part = exc.stdout.decode("utf-8", errors="ignore") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
-            err_part = exc.stderr.decode("utf-8", errors="ignore") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
-            combined = f"[TIMEOUT after {timeout_sec}s] {' '.join(cmd[:3])}\n{out_part}\n{err_part}".strip()
-            return (124, combined)
+            timed_out = False
+            try:
+                proc.wait(timeout=timeout_sec)
+            except subprocess.TimeoutExpired:
+                timed_out = True
+                if os.name != "nt":
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                else:
+                    proc.kill()
+                try:
+                    proc.wait(timeout=3)
+                except Exception:
+                    pass
+
+            out_f.seek(0)
+            err_f.seek(0)
+            out_part = out_f.read().decode("utf-8", errors="ignore")
+            err_part = err_f.read().decode("utf-8", errors="ignore")
+            if timed_out:
+                combined = f"[TIMEOUT after {timeout_sec}s] {' '.join(cmd[:3])}\n{out_part}\n{err_part}".strip()
+                return (124, combined)
+            combined = (out_part + "\n" + err_part).strip()
+            return (int(proc.returncode or 0), combined)
 
     @staticmethod
     def _extract_hermes_session_id(output: str) -> Optional[str]:
